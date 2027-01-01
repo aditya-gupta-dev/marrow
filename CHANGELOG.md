@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com), and versions 
 
 ## [Unreleased]
 
+- An open section, and one that was scrolled, stopped 3 pixels short and kept marrow awake for every
+  frame of the screen. Now it arrives, and marrow sleeps.
+
 ## [0.3.0]
 
 First public version.

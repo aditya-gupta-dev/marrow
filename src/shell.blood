@@ -337,6 +337,11 @@ priv fn Shell.configure(mut s: Shell, i: u64, serial: u32, w: u32, h: u32) needs
     s.refresh(i)
 }
 
+/// How close motion in whole pixels has to be to land. Three pixels away, a frame's worth is less
+/// than half a pixel and rounds to nothing: with less than 3 here it would never arrive, and ask
+/// for frames for ever.
+priv const SNAP: f32 = 3.5
+
 /// Moves `from` a frame's worth towards `to`, and lands on it once it is close.
 priv fn eased(from: f32, to: f32, dt: f32, close: f32) -> f32 {
     let d: f32 = to - from
@@ -392,13 +397,13 @@ priv fn Shell.refresh(mut s: Shell, i: u64) needs { Os, std.os.Libc } {
             let want: i32 = if s.closing != 0 { 0 } else { imin(all, h) }
             s.scroll_to = imin(imax(0, all - h), imax(0, s.scroll_to))
             if s.m.ui.scroll != s.scroll_to {
-                s.m.ui.scroll = eased(s.m.ui.scroll.to_f32(), s.scroll_to.to_f32(), dt, 2.0).round().to_i32()
+                s.m.ui.scroll = eased(s.m.ui.scroll.to_f32(), s.scroll_to.to_f32(), dt, SNAP).round().to_i32()
                 let _ = panel_zones(s.m, mut s.ty, hover, arg, mut zones)
                 moving = s.m.ui.scroll != s.scroll_to
             }
             let was: i32 = s.surfs[i].shown
             // It opens gently and bites shut.
-            let now: i32 = eased(was.to_f32(), want.to_f32(), if s.closing != 0 { dt * 1.5 } else { dt }, if s.closing != 0 { 24.0 } else { 2.0 }).round().to_i32()
+            let now: i32 = eased(was.to_f32(), want.to_f32(), if s.closing != 0 { dt * 1.5 } else { dt }, if s.closing != 0 { 24.0 } else { SNAP }).round().to_i32()
             if now != was {
                 // The jaw moves, and uncovers or clears what is between.
                 dirty.push(rect(0, imin(was, now) - JAW_H - 2, w, (was - now).abs() + JAW_H + 2))
@@ -1995,13 +2000,30 @@ test "motion gets closer every frame and arrives" {
     let v: f32 = 0.0
     let n: u32 = 0
     while v != 500.0 && n < 200 {
-        let to: f32 = eased(v, 500.0, 0.0078, 2.0)
+        let to: f32 = eased(v, 500.0, 0.0078, SNAP)
         assert to > v && to <= 500.0
         v = to
         n += 1
     }
     // Under a quarter of a second at 144 frames.
     assert v == 500.0 && n < 36
+}
+
+test "motion in whole pixels never stops short" {
+    // The distance one frame can no longer cover has to be one that snaps.
+    for d in 1i32..600 {
+        for to in [0i32, 600] {
+            let v: i32 = if to == 0 { d } else { 600 - d }
+            let n: u32 = 0
+            while v != to && n < 200 {
+                let next: i32 = eased(v.to_f32(), to.to_f32(), 0.0078, SNAP).round().to_i32()
+                assert next != v
+                v = next
+                n += 1
+            }
+            assert v == to
+        }
+    }
 }
 
 test "volume steps are two percent, one near the bottom, and stop at 100" {
