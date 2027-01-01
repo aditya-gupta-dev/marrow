@@ -1,0 +1,264 @@
+/// The Wayland wire: requests packed into one buffer, events unpacked from another, and the object
+/// table that says what each id is. No libwayland, so nothing is allocated per event.
+namespace marrow
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Free
+    Display
+    Registry
+    Callback
+    Frame
+    Compositor
+    Shm
+    Pool
+    Buffer
+    Surface
+    LayerShell
+    LayerSurface
+    Seat
+    Pointer
+    Keyboard
+    Output
+    CursorManager
+    CursorDevice
+    Shortcuts
+    Shortcut
+    GrabManager
+    Grab
+    Region
+    Camera
+    Photo
+    /// Nothing that it says matters, if it says anything.
+    Quiet
+}
+
+/// What an object id stands for; `arg` is the slot, output or action it belongs to.
+@derive(Copy)
+pub struct Obj {
+    pub kind: Kind
+    pub arg: u32
+}
+
+pub struct Wire {
+    pub fd: i32
+    pub out: std.bytes.Bytes
+    pub inb: std.bytes.Bytes
+    pub objs: Vec<Obj>
+    pub spare: Vec<u32>
+    /// Descriptors received and not yet claimed by an event.
+    pub fds: Vec<i32>
+    pub mark: u64
+    pub dead: bool
+}
+
+pub fn Wire.new(fd: i32) -> Wire {
+    let objs: Vec<Obj> = Vec.with_capacity<Obj>(64)
+    objs.push(Obj { kind: .Free, arg: 0 })
+    objs.push(Obj { kind: .Display, arg: 0 })
+    Wire {
+        fd
+        out: std.bytes.Bytes.with_capacity(1024)
+        inb: std.bytes.Bytes.with_capacity(4096)
+        objs: move objs
+        spare: []
+        fds: []
+        mark: 0
+        dead: false
+    }
+}
+
+/// A new client object id. Ids the server has let go of are used again, so the table stays small.
+pub fn Wire.make(mut w: Wire, kind: Kind, arg: u32 = 0) -> u32 {
+    if (try w.spare.pop()).ok() is .Some(id) {
+        w.objs[id.to_u64()] = Obj { kind, arg }
+        return id
+    }
+    w.objs.push(Obj { kind, arg })
+    (w.objs.len() - 1).to_u32()
+}
+
+pub fn Wire.obj(w: Wire, id: u32) -> Obj {
+    w.objs.get_cloned(id.to_u64()) ?? Obj { kind: .Free, arg: 0 }
+}
+
+/// The object is destroyed here; its id comes back when the server answers `delete_id`.
+pub fn Wire.forget(mut w: Wire, id: u32) {
+    if id.to_u64() < w.objs.len() { w.objs[id.to_u64()] = Obj { kind: .Free, arg: 0 } }
+}
+
+/// A request whose arguments are all 32-bit words, which is nearly every request.
+pub fn Wire.req(mut w: Wire, id: u32, op: u32, args: [u32]) {
+    w.out.push_u32_le(id)
+    w.out.push_u32_le((((args.len() * 4) + 8).to_u32() << 16) | op)
+    for a in args { w.out.push_u32_le(a) }
+}
+
+/// Starts a request that carries text; finish it with `end`.
+pub fn Wire.begin(mut w: Wire, id: u32, op: u32) {
+    w.mark = w.out.len()
+    w.out.push_u32_le(id)
+    w.out.push_u32_le(op)
+}
+
+pub fn Wire.word(mut w: Wire, v: u32) { w.out.push_u32_le(v) }
+
+pub fn Wire.text(mut w: Wire, s: str) {
+    let n: u64 = s.len() + 1
+    w.out.push_u32_le(n.to_u32())
+    w.out.push_str(s)
+    let pad: u64 = 4 - (s.len() % 4)
+    for _i in 0..pad { w.out.push_byte(0) }
+}
+
+pub fn Wire.end(mut w: Wire) {
+    let n: u64 = w.out.len() - w.mark
+    let size: [u8] = w.out.slice_mut(w.mark + 6, w.mark + 8)
+    size[0] = (n & 255).to_u8()
+    size[1] = (n >> 8).to_u8()
+}
+
+pub fn Wire.flush(mut w: Wire) needs { Os } {
+    if w.out.is_empty() { return }
+    if (try send_all(w.fd, w.out.view_of())).is_err() { w.dead = true }
+    w.out.clear()
+}
+
+/// Sends what is queued with descriptor `fd` attached to the first byte (`wl_shm.create_pool`).
+pub fn Wire.flush_with_fd(mut w: Wire, fd: i32) needs { Os } {
+    let iov: Vec<IoVec> = [IoVec { base: Os.addr_u8(w.out.view_of(), 0, 0), len: w.out.len() }]
+    // struct cmsghdr { size_t len = 20; int level = SOL_SOCKET; int type = SCM_RIGHTS; } + the fd
+    let ctl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    ctl.push_u64_le(20)
+    ctl.push_u32_le(1)
+    ctl.push_u32_le(1)
+    ctl.push_u32_le(fd.to_u32())
+    ctl.push_u32_le(0)
+    let m: MsgHdr = MsgHdr {
+        name: 0, name_len: 0, pad0: 0
+        iov: Os.addr_iov(iov, 0, 0), iov_len: 1
+        control: Os.addr_u8(ctl.view_of(), 0, 0), control_len: 24
+        flags: 0, pad1: 0
+    }
+    let sent: u64 = (Os.sendmsg(w.fd, m, MSG_NOSIGNAL) ?? -1).to_u64()
+    if sent > w.out.len() {
+        w.dead = true
+    } else if sent < w.out.len() {
+        if (try send_all(w.fd, w.out.view_of()[sent..])).is_err() { w.dead = true }
+    }
+    hold(iov)
+    hold(ctl)
+    w.out.clear()
+}
+
+/// Keeps a buffer alive past a call that only holds its address.
+pub fn hold<T>(_v: T) {}
+
+/// Reads whatever the server has sent, without waiting. `inb` then holds whole and partial events.
+pub fn Wire.fill(mut w: Wire) needs { Os } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let ctl: Vec<u8> = Vec.filled(128, 0)
+    loop {
+        let iov: Vec<IoVec> = [IoVec { base: Os.addr_u8(buf, 0, 0), len: 4096 }]
+        let m: MsgHdr = MsgHdr {
+            name: 0, name_len: 0, pad0: 0
+            iov: Os.addr_iov(iov, 0, 0), iov_len: 1
+            control: Os.addr_u8(ctl, 0, 0), control_len: 128
+            flags: 0, pad1: 0
+        }
+        let n: i64 = Os.recvmsg(w.fd, mut m, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) catch {
+            e => {
+                if e.code == EINTR { continue }
+                if e.code != EAGAIN { w.dead = true }
+                hold(iov)
+                break
+            }
+        }
+        hold(iov)
+        if n == 0 {
+            w.dead = true
+            break
+        }
+        // Each control header is 16 bytes, then its descriptors, padded to 8.
+        let at: u64 = 0
+        while at + 20 <= m.control_len && at + 20 <= 128 {
+            let len: u64 = std.bytes.load_u32_le(ctl, at).to_u64()
+            if len < 16 || at + len > 128 { break }
+            if std.bytes.load_u32_le(ctl, at + 8) == 1 && std.bytes.load_u32_le(ctl, at + 12) == 1 {
+                let p: u64 = at + 16
+                while p + 4 <= at + len {
+                    w.fds.push(std.bytes.load_u32_le(ctl, p).to_i32())
+                    p += 4
+                }
+            }
+            at += (len + 7) & ~7u64
+        }
+        w.inb.push_bytes(buf.view_of()[0..n.to_u64()])
+        if n < 4096 { break }
+    }
+}
+
+/// One event: its object, its opcode and a cursor over its arguments.
+pub struct Event {
+    pub id: u32
+    pub op: u32
+    at: u64
+}
+
+pub fn Event.u32(mut e: Event, b: [u8]) -> u32 {
+    if e.at + 4 > b.len() { return 0 }
+    let v: u32 = std.bytes.load_u32_le(b, e.at)
+    e.at += 4
+    v
+}
+
+pub fn Event.i32(mut e: Event, b: [u8]) -> i32 { e.u32(b).to_i32() }
+
+/// A `wl_fixed` rounded down to whole pixels.
+pub fn Event.fixed(mut e: Event, b: [u8]) -> i32 { e.u32(b).to_i32() >> 8 }
+
+pub fn Event.text(mut e: Event, b: [u8]) -> str {
+    let n: u64 = e.u32(b).to_u64()
+    if n == 0 || e.at + n > b.len() { return "" }
+    let s: str = std.text.from_utf8_lossy(b[e.at..e.at + n - 1])
+    e.at += (n + 3) & ~3u64
+    s
+}
+
+test "requests carry their size and opcode" {
+    let w: Wire = Wire.new(-1)
+    w.req(3, 2, [7, 8])
+    let b: [u8] = w.out.view_of()
+    assert b.len() == 16
+    assert std.bytes.load_u32_le(b, 0) == 3
+    assert std.bytes.load_u32_le(b, 4) == (16 << 16 | 2)
+    assert std.bytes.load_u32_le(b, 12) == 8
+}
+
+test "text arguments are counted with their NUL and padded to four bytes" {
+    for s in ["", "abc", "abcd", "wl_shm"] {
+        let w: Wire = Wire.new(-1)
+        w.begin(2, 0)
+        w.text(s)
+        w.word(9)
+        w.end()
+        let b: [u8] = w.out.view_of()
+        assert b.len() % 4 == 0
+        assert (std.bytes.load_u32_le(b, 4) >> 16).to_u64() == b.len()
+        let e: Event = Event { id: 2, op: 0, at: 8 }
+        assert e.text(b) == s
+        assert e.u32(b) == 9
+    }
+}
+
+test "ids are used again only after the server lets go" {
+    let w: Wire = Wire.new(-1)
+    let a: u32 = w.make(.Surface, 1)
+    let b: u32 = w.make(.Buffer, 2)
+    assert a == 2 && b == 3
+    w.forget(a)
+    assert w.make(.Pool) == 4
+    w.spare.push(a)
+    assert w.make(.Region, 5) == 2
+    assert w.obj(2).kind == .Region
+}

@@ -1,0 +1,548 @@
+/// A D-Bus connection that only does what the shell needs: send a call, remember what the answer
+/// is for, and walk whatever comes back. Nothing ever waits for a service.
+namespace marrow
+
+/// What an answer is for.
+@derive(Copy, Eq)
+pub enum Ask {
+    Nothing
+    Hello
+    Profile
+    // NetworkManager
+    Network
+    Connection
+    AccessPoint
+    Air
+    Saved
+    Settings
+    Joined
+    Activated
+    Parted
+    // BlueZ
+    Bluetooth
+    Radio
+    Paired
+    Linked
+    Unlinked
+    // Notifications
+    Name
+    Mirror
+}
+
+pub struct Bus {
+    pub fd: i32
+    inb: std.bytes.Bytes
+    out: std.bytes.Bytes
+    serial: u32
+    waiting: Vec<(u32, Ask, str)>
+}
+
+/// A message's head as it goes out. Empty fields are left off.
+pub struct Head {
+    pub kind: u8
+    pub dest: str
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub error: str
+    pub reply_to: u32
+    pub sig: str
+}
+
+/// One message, read in place.
+pub struct Message {
+    pub kind: u8
+    pub serial: u32
+    /// Set when the caller does not want an answer.
+    pub mute: bool
+    pub reply_to: u32
+    pub path: str
+    pub iface: str
+    pub member: str
+    pub error: str
+    pub sender: str
+    pub sig: str
+    pub body: Vec<u8>
+}
+
+pub fn Bus.new() -> Bus { Bus { fd: -1, inb: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), serial: 0, waiting: [] } }
+
+pub fn Bus.hang_up(mut b: Bus) needs { Os } {
+    if b.fd >= 0 { let _ = Os.close(b.fd) }
+    b.fd = -1
+    b.inb.clear()
+    b.waiting.clear()
+}
+
+/// Connects, says who we are and says hello.
+pub fn Bus.dial(mut b: Bus, path: str) needs { Os } {
+    b.fd = dial(path) ?? return
+    let uid: str = "${Os.getuid()}"
+    let hex: str = ""
+    for i in 0..uid.len() { hex.push("3${(uid.byte(i) - '0').to_u64()}") }
+    let _ = try send_all(b.fd, "\0AUTH EXTERNAL $hex\r\n")
+    // The only exchange that is waited for: a bus that cannot say OK within a second is not there.
+    let p: [PollFd; 1] = [PollFd { fd: b.fd, events: POLLIN, revents: 0 }]
+    let buf: Vec<u8> = Vec.filled(256, 0)
+    let n: i64 = if (Os.poll(mut p, 1000) ?? 0) > 0 { Os.read(b.fd, mut buf) ?? 0 } else { 0 }
+    if n < 2 || buf[0] != 'O' || buf[1] != 'K' {
+        b.hang_up()
+        return
+    }
+    let _ = try send_all(b.fd, "BEGIN\r\n")
+    b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [], .Hello)
+}
+
+pub fn pad(mut b: std.bytes.Bytes, to: u64) { while b.len() % to != 0 { b.push_byte(0) } }
+
+pub fn put_u32(mut b: std.bytes.Bytes, v: u32) {
+    pad(mut b, 4)
+    b.push_u32_le(v)
+}
+
+pub fn put_text(mut b: std.bytes.Bytes, s: str) {
+    put_u32(mut b, s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+pub fn put_sig(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+/// Starts an array whose items align to `item`; `close_array` fills in how long it became.
+pub fn open_array(mut b: std.bytes.Bytes, item: u64) -> u64 {
+    put_u32(mut b, 0)
+    let at: u64 = b.len() - 4
+    pad(mut b, item)
+    at
+}
+
+pub fn close_array(mut b: std.bytes.Bytes, at: u64, item: u64) {
+    let from: u64 = (at + 4 + item - 1) / item * item
+    let n: u32 = (b.len() - from).to_u32()
+    for i in 0..4u32 { b.set(at + i.to_u64(), (n >> (i * 8)).to_u8()) }
+}
+
+priv fn put_field(mut m: std.bytes.Bytes, code: u8, kind: str, value: str) {
+    if value.is_empty() { return }
+    pad(mut m, 8)
+    m.push_byte(code)
+    put_sig(mut m, kind)
+    if code == 8 { put_sig(mut m, value) } else { put_text(mut m, value) }
+}
+
+priv fn Head.new(kind: u8) -> Head { Head { kind, dest: "", path: "", iface: "", member: "", error: "", reply_to: 0, sig: "" } }
+
+/// Frames and sends one message, and answers its serial.
+priv fn Bus.post(mut b: Bus, h: Head, body: [u8], flags: u8) -> u32 needs { Os } {
+    if b.fd < 0 { return 0 }
+    b.serial += 1
+    let m: std.bytes.Bytes = std.mem.replace(mut b.out, std.bytes.Bytes.new())
+    m.clear()
+    m.push_byte('l')
+    m.push_byte(h.kind)
+    m.push_byte(flags)
+    m.push_byte(1)
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(b.serial)
+    m.push_u32_le(0)
+    put_field(mut m, 1, "o", h.path)
+    put_field(mut m, 2, "s", h.iface)
+    put_field(mut m, 3, "s", h.member)
+    put_field(mut m, 4, "s", h.error)
+    if h.reply_to != 0 {
+        pad(mut m, 8)
+        m.push_byte(5)
+        put_sig(mut m, "u")
+        put_u32(mut m, h.reply_to)
+    }
+    put_field(mut m, 6, "s", h.dest)
+    put_field(mut m, 8, "g", h.sig)
+    let n: u32 = (m.len() - 16).to_u32()
+    for i in 0..4u32 { m.set(12 + i.to_u64(), (n >> (i * 8)).to_u8()) }
+    pad(mut m, 8)
+    m.push_bytes(body)
+    if (try send_all(b.fd, m.view_of())).is_err() { b.hang_up() }
+    b.out = move m
+    b.serial
+}
+
+/// Sends a method call. Calls made for nothing want no answer; questions never start a service
+/// that is not running. `about` comes back with the answer.
+pub fn Bus.call(mut b: Bus, dest: str, path: str, iface: str, member: str, sig: str, body: [u8], why: Ask, about: str = "") needs { Os } {
+    let h: Head = Head { kind: 1, dest: dest.clone(), path: path.clone(), iface: iface.clone(), member: member.clone(), error: "", reply_to: 0, sig: sig.clone() }
+    let n: u32 = b.post(h, body, if why == .Nothing { 1 } else { 2 })
+    if why != .Nothing && n != 0 { b.waiting.push((n, why, about.clone())) }
+}
+
+/// Answers a call someone made to marrow.
+pub fn Bus.answer(mut b: Bus, m: Message, sig: str, body: [u8]) needs { Os } { b.answer_to(m.sender, m.serial, sig, body, m.mute) }
+
+pub fn Bus.answer_to(mut b: Bus, to: str, serial: u32, sig: str, body: [u8], mute: bool = false) needs { Os } {
+    if mute { return }
+    let h: Head = Head.new(2)
+    h.dest = to.clone()
+    h.reply_to = serial
+    h.sig = sig.clone()
+    let _ = b.post(h, body, 1)
+}
+
+pub fn Bus.refuse(mut b: Bus, to: str, serial: u32, error: str, why: str) needs { Os } {
+    let h: Head = Head.new(3)
+    h.dest = to.clone()
+    h.reply_to = serial
+    h.error = error.clone()
+    h.sig = "s"
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, why)
+    let _ = b.post(h, a.view_of(), 1)
+}
+
+pub fn Bus.signal(mut b: Bus, path: str, iface: str, member: str, sig: str, body: [u8]) needs { Os } {
+    let h: Head = Head.new(4)
+    h.path = path.clone()
+    h.iface = iface.clone()
+    h.member = member.clone()
+    h.sig = sig.clone()
+    let _ = b.post(h, body, 1)
+}
+
+pub fn Bus.unwatch(mut b: Bus, rule: str) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, rule)
+    b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RemoveMatch", "s", a.view_of(), .Nothing)
+}
+
+pub fn Bus.watch(mut b: Bus, rule: str) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, rule)
+    b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", a.view_of(), .Nothing)
+}
+
+pub fn Bus.get(mut b: Bus, dest: str, path: str, iface: str, why: Ask, about: str = "") needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, iface)
+    b.call(dest, path, "org.freedesktop.DBus.Properties", "GetAll", "s", a.view_of(), why, about)
+}
+
+/// Sets a property; `sig` is `b` or `s`, and `value` is its text, or "1" and "0".
+pub fn Bus.set(mut b: Bus, dest: str, path: str, iface: str, name: str, sig: str, value: str, why: Ask = .Nothing) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, iface)
+    put_text(mut a, name)
+    put_sig(mut a, sig)
+    if sig == "b" { put_u32(mut a, if value == "1" { 1 } else { 0 }) } else { put_text(mut a, value) }
+    b.call(dest, path, "org.freedesktop.DBus.Properties", "Set", "ssv", a.view_of(), why)
+}
+
+/// Takes in what has arrived. `next` then hands the messages out one at a time.
+pub fn Bus.fill(mut b: Bus) needs { Os } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n: i64 = Os.read(b.fd, mut buf) ?? 0
+    if n <= 0 { b.hang_up() } else { b.inb.push_bytes(buf.view_of()[0..n.to_u64()]) }
+}
+
+pub fn Bus.next(mut b: Bus) -> Option<Message> needs { Os } {
+    let v: [u8] = b.inb.view_of()
+    if v.len() < 16 { return .None }
+    let body: u64 = std.bytes.load_u32_le(v, 4).to_u64()
+    let head: u64 = std.bytes.load_u32_le(v, 12).to_u64()
+    let start: u64 = (16 + head + 7) & ~7u64
+    if v[0] != 'l' || body > 16_000_000 || head > 1_000_000 {
+        b.hang_up()
+        return .None
+    }
+    if v.len() < start + body { return .None }
+    let m: Message = read_head(v[0..start])
+    m.body = v[start..start + body].to_vec()
+    b.inb.consume(start + body)
+    // A big answer (every Bluetooth device) should not leave a big buffer behind.
+    if b.inb.is_empty() { b.inb = std.bytes.Bytes.new() }
+    .Some(m)
+}
+
+priv fn read_head(v: [u8]) -> Message {
+    let m: Message = Message {
+        kind: v[1], serial: std.bytes.load_u32_le(v, 8), mute: v[2] & 1 == 1, reply_to: 0
+        path: "", iface: "", member: "", error: "", sender: "", sig: "", body: []
+    }
+    let r: Walk = Walk { at: 16, bad: false }
+    while r.at < v.len() && !r.bad {
+        r.align(8)
+        if r.at + 4 > v.len() { break }
+        let code: u8 = r.byte(v)
+        let sig: str = r.sig(v)
+        match code {
+            1 => { m.path = r.text(v) }
+            2 => { m.iface = r.text(v) }
+            3 => { m.member = r.text(v) }
+            4 => { m.error = r.text(v) }
+            5 => { m.reply_to = r.u32(v) }
+            7 => { m.sender = r.text(v) }
+            8 => { m.sig = r.sig(v) }
+            0 => break
+            _ => r.skip(v, sig)
+        }
+    }
+    m
+}
+
+/// What the message with this serial was asked for, and about what.
+pub fn Bus.claim(mut b: Bus, serial: u32) -> (Ask, str) {
+    for i in 0..b.waiting.len() {
+        if b.waiting[i].0 == serial {
+            let (_n, why, about): (u32, Ask, str) = b.waiting.swap_remove(i) ?? return (.Nothing, "")
+            return (why, about)
+        }
+    }
+    (.Nothing, "")
+}
+
+/// A cursor over marshalled values. Reads past the end set `bad` and answer nothing.
+pub struct Walk {
+    pub at: u64
+    pub bad: bool
+}
+
+pub fn Walk.new() -> Walk { Walk { at: 0, bad: false } }
+
+pub fn Walk.align(mut w: Walk, to: u64) { w.at = (w.at + to - 1) / to * to }
+
+pub fn Walk.byte(mut w: Walk, b: [u8]) -> u8 {
+    if w.at >= b.len() {
+        w.bad = true
+        return 0
+    }
+    w.at += 1
+    b[w.at - 1]
+}
+
+pub fn Walk.u32(mut w: Walk, b: [u8]) -> u32 {
+    w.align(4)
+    if w.at + 4 > b.len() {
+        w.bad = true
+        return 0
+    }
+    w.at += 4
+    std.bytes.load_u32_le(b, w.at - 4)
+}
+
+pub fn Walk.text(mut w: Walk, b: [u8]) -> str {
+    let n: u64 = w.u32(b).to_u64()
+    w.span(b, n)
+}
+
+pub fn Walk.sig(mut w: Walk, b: [u8]) -> str {
+    let n: u64 = w.byte(b).to_u64()
+    w.span(b, n)
+}
+
+priv fn Walk.span(mut w: Walk, b: [u8], n: u64) -> str {
+    if w.bad || w.at + n + 1 > b.len() {
+        w.bad = true
+        return ""
+    }
+    w.at += n + 1
+    std.text.from_utf8_lossy(b[w.at - n - 1..w.at - 1])
+}
+
+/// Steps into an array and answers where it ends.
+pub fn Walk.array(mut w: Walk, b: [u8], item_align: u64) -> u64 {
+    let n: u64 = w.u32(b).to_u64()
+    w.align(item_align)
+    if w.at + n > b.len() {
+        w.bad = true
+        return w.at
+    }
+    w.at + n
+}
+
+/// Skips one complete value of type `sig`.
+pub fn Walk.skip(mut w: Walk, b: [u8], sig: str) {
+    let i: u64 = 0
+    while i < sig.len() && !w.bad {
+        let n: u64 = type_len(sig, i)
+        w.skip_one(b, sig[i..i + n])
+        i += n
+    }
+}
+
+priv fn Walk.skip_one(mut w: Walk, b: [u8], t: str) {
+    let c: u8 = t.byte(0)
+    match c {
+        'y' => { let _ = w.byte(b) }
+        'n' | 'q' => {
+            w.align(2)
+            w.at += 2
+        }
+        'b' | 'i' | 'u' | 'h' => { let _ = w.u32(b) }
+        'x' | 't' | 'd' => {
+            w.align(8)
+            w.at += 8
+        }
+        's' | 'o' => { let _ = w.text(b) }
+        'g' => { let _ = w.sig(b) }
+        'v' => {
+            let s: str = w.sig(b)
+            if s.is_empty() { w.bad = true } else { w.skip(b, s) }
+        }
+        'a' => { w.at = w.array(b, align_of(t.byte(1))) }
+        '(' | '{' => {
+            w.align(8)
+            w.skip(b, t[1..t.len() - 1])
+        }
+        _ => { w.bad = true }
+    }
+    if w.at > b.len() { w.bad = true }
+}
+
+priv fn align_of(c: u8) -> u64 {
+    match c {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+/// How long the single complete type at `i` is.
+priv fn type_len(s: str, i: u64) -> u64 {
+    let c: u8 = s.byte(i)
+    if c == 'a' { return if i + 1 < s.len() { 1 + type_len(s, i + 1) } else { 1 } }
+    if c != '(' && c != '{' { return 1 }
+    let deep: u64 = 0
+    for j in i..s.len() {
+        let d: u8 = s.byte(j)
+        if d == '(' || d == '{' { deep += 1 }
+        if d == ')' || d == '}' {
+            deep -= 1
+            if deep == 0 { return j - i + 1 }
+        }
+    }
+    s.len() - i
+}
+
+/// A variant boiled down to what the shell reads: text, a number or a list of texts.
+pub struct Value {
+    pub text: str
+    pub num: u64
+    pub list: Vec<str>
+}
+
+pub fn Walk.value(mut w: Walk, b: [u8]) -> Value {
+    let s: str = w.sig(b)
+    let v: Value = Value { text: "", num: 0, list: [] }
+    match s {
+        "s" | "o" => { v.text = w.text(b) }
+        "b" | "u" | "i" => { v.num = w.u32(b).to_u64() }
+        "n" | "q" => {
+            w.align(2)
+            if w.at + 2 <= b.len() { v.num = b[w.at].to_u64() | b[w.at + 1].to_u64() << 8 }
+            w.at += 2
+        }
+        "y" => { v.num = w.byte(b).to_u64() }
+        "x" | "t" => {
+            w.align(8)
+            if w.at + 8 <= b.len() { v.num = std.bytes.load_u64_le(b, w.at) }
+            w.at += 8
+        }
+        "ay" => {
+            let end: u64 = w.array(b, 1)
+            if !w.bad { v.text = std.text.from_utf8_lossy(b[w.at..end]) }
+            w.at = end
+        }
+        "as" | "ao" => {
+            let end: u64 = w.array(b, 4)
+            while w.at < end && !w.bad { v.list.push(w.text(b)) }
+            w.at = end
+        }
+        _ => if s.is_empty() { w.bad = true } else { w.skip(b, s) }
+    }
+    v
+}
+
+/// Reads an `a{sv}` and answers the values of `names`, in their order; what is missing is empty.
+pub fn Walk.pick(mut w: Walk, b: [u8], names: [str]) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for _n in names { out.push(Value { text: "", num: 0, list: [] }) }
+    let end: u64 = w.array(b, 8)
+    while w.at < end && !w.bad {
+        w.align(8)
+        let key: str = w.text(b)
+        let v: Value = w.value(b)
+        for i in 0..names.len() {
+            if names[i] == key {
+                out[i] = move v
+                break
+            }
+        }
+    }
+    out
+}
+
+test "what is put in an array is as long as it says" {
+    for lead in 0..3u32 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        for _i in 0..lead { put_u32(mut b, 9) }
+        let at: u64 = open_array(mut b, 8)
+        put_text(mut b, "On")
+        put_sig(mut b, "u")
+        put_u32(mut b, 5)
+        pad(mut b, 8)
+        put_text(mut b, "Name")
+        put_sig(mut b, "s")
+        put_text(mut b, "x")
+        close_array(mut b, at, 8)
+        put_u32(mut b, 77)
+        let w: Walk = Walk { at: lead.to_u64() * 4, bad: false }
+        let v: Vec<Value> = w.pick(b.view_of(), ["Name", "None", "On"])
+        assert v[0].text == "x" && v[1].text == "" && v[2].num == 5
+        assert w.u32(b.view_of()) == 77 && !w.bad
+    }
+}
+
+test "a call is framed and aligned the way the bus wants" {
+    let w: Walk = Walk { at: 0, bad: false }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut b, "org.x")
+    put_text(mut b, "On")
+    put_sig(mut b, "b")
+    put_u32(mut b, 1)
+    assert w.text(b.view_of()) == "org.x"
+    assert w.text(b.view_of()) == "On"
+    assert w.value(b.view_of()).num == 1
+    assert w.at == b.len() && !w.bad
+}
+
+test "unknown values are stepped over whole" {
+    // a{sv} with one entry "k" -> (variant of a(su) holding one item), then a marker
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(0)
+    pad(mut b, 8)
+    let from: u64 = b.len()
+    put_text(mut b, "k")
+    put_sig(mut b, "a(su)")
+    put_u32(mut b, 12)
+    pad(mut b, 8)
+    put_text(mut b, "abc")
+    put_u32(mut b, 5)
+    b.set(0, (b.len() - from).to_u8())
+    put_u32(mut b, 77)
+    let w: Walk = Walk { at: 0, bad: false }
+    w.skip(b.view_of(), "a{sv}")
+    assert w.u32(b.view_of()) == 77 && !w.bad
+    assert type_len("a{s(iv)}u", 0) == 8
+    let v: Walk = Walk { at: 8, bad: false }
+    assert v.text(b.view_of()) == "k"
+    let _ = v.value(b.view_of())
+    assert v.u32(b.view_of()) == 77 && !v.bad
+}
+
+test "garbage ends quietly" {
+    let w: Walk = Walk { at: 0, bad: false }
+    w.skip(b"\xff\xff\xff\x7f", "s")
+    assert w.bad
+}

@@ -1,0 +1,18 @@
+name: Something is missing
+description: Suggest something new or different
+labels: [idea]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What do you want to be able to do?
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Could it be a component?
+      description: Components are separate programs that add their own section; see sdk/README.md.
+      options: ["Yes", "No, it has to be in the shell", "I do not know"]
+    validations:
+      required: true

@@ -1,0 +1,158 @@
+/// The one settings file, ~/.config/marrow/marrow.conf: `[section]` lines, `name = value` lines and
+/// `#` comments. It is read when it is needed, so a change counts at once and nothing has to be told.
+namespace marrow
+
+/// How the cat behaves that comes for closed windows.
+@derive(Copy, Eq)
+pub struct CatWays {
+    pub on: bool
+    /// 2 is twice as fast.
+    pub speed: f32
+    /// Somewhere else each time, or always at `position`, which goes from 0 (left) to 100 (right).
+    pub random: bool
+    pub position: f32
+    pub size: f32
+}
+
+pub const CatWays.USUAL: CatWays = CatWays { on: true, speed: 1.0, random: true, position: 50.0, size: 1.0 }
+
+/// What the file says about the cat, and what in it makes no sense. Whatever is not said, or not
+/// understood, is as usual.
+pub fn cat_ways(text: str) -> (CatWays, Vec<str>) {
+    let out: CatWays = CatWays.USUAL
+    let wrong: Vec<str> = []
+    let section: str = ""
+    let n: u32 = 0
+    for raw in text.split("\n") {
+        n += 1
+        let line: str = uncommented(raw)
+        if line.is_empty() { continue }
+        if line.starts_with("[") {
+            section = line.clone()
+            if section != "[cat]" { wrong.push("line $n: there is no section $line") }
+            continue
+        }
+        let cut: u64 = line.find("=") ?? line.len()
+        if cut == line.len() {
+            wrong.push("line $n: expected \"name = value\"")
+            continue
+        }
+        // What is in a section that does not exist has been complained about already.
+        if section != "[cat]" && !section.is_empty() { continue }
+        let (name, value): (str, str) = (line[0..cut].trim().clone(), line[cut + 1..].trim().clone())
+        let fine: str = match name {
+            "enabled" => match value {
+                "on" | "true" | "yes" | "1" => { out.on = true; "" }
+                "off" | "false" | "no" | "0" => { out.on = false; "" }
+                _ => "on or off"
+            }
+            "spawn" => match value {
+                "random" => { out.random = true; "" }
+                "fixed" => { out.random = false; "" }
+                _ => "random or fixed"
+            }
+            "speed" => if number_in(value, 0.1, 10.0) is .Some(v) { out.speed = v; "" } else { "a number from 0.1 to 10" }
+            "position" => if number_in(value, 0.0, 100.0) is .Some(v) { out.position = v; "" } else { "a number from 0 to 100" }
+            "size" => if number_in(value, 0.5, 3.0) is .Some(v) { out.size = v; "" } else { "a number from 0.5 to 3" }
+            _ => {
+                wrong.push("line $n: there is no setting \"$name\"")
+                ""
+            }
+        }
+        if !fine.is_empty() { wrong.push("line $n: $name has to be $fine, not \"$value\"") }
+    }
+    (out, wrong)
+}
+
+priv fn uncommented(line: str) -> str { line[0..line.find("#") ?? line.len()].trim().clone() }
+
+/// `s` as a number, if it is one between `least` and `most`.
+priv fn number_in(s: str, least: f32, most: f32) -> Option<f32> {
+    let (whole, parts, scale, dots): (f32, f32, f32, u32) = (0.0, 0.0, 1.0, 0)
+    if s.is_empty() || s == "." || s.len() > 8 { return .None }
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == '.' && dots == 0 {
+            dots = 1
+        } else if c < '0' || c > '9' {
+            return .None
+        } else if dots == 0 {
+            whole = whole * 10.0 + (c - '0').to_f32()
+        } else {
+            scale = scale / 10.0
+            parts += (c - '0').to_f32() * scale
+        }
+    }
+    let v: f32 = whole + parts
+    if v < least || v > most { .None } else { .Some(v) }
+}
+
+/// `text` with the cat's setting `name` changed to `value`, and everything else as it was.
+pub fn with_cat(text: str, name: str, value: str) -> str {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(l.clone()) }
+    while !lines.is_empty() && lines[lines.len() - 1].trim().is_empty() { let _ = try lines.pop() }
+    let here: bool = false
+    let head: Option<u64> = .None
+    for i in 0..lines.len() {
+        let l: str = uncommented(lines[i])
+        if l.starts_with("[") {
+            here = l == "[cat]"
+            if here { head = .Some(i) }
+        } else if here {
+            let cut: u64 = l.find("=") ?? continue
+            if l[0..cut].trim() != name { continue }
+            let mark: u64 = lines[i].find("#") ?? lines[i].len()
+            let note: str = if mark < lines[i].len() { "  ${lines[i][mark..]}" } else { "" }
+            lines[i] = "$name = $value$note"
+            return joined(lines)
+        }
+    }
+    if head is .Some(at) { let _ = try lines.insert(at + 1, "$name = $value") } else {
+        if !lines.is_empty() { lines.push("") }
+        lines.push("[cat]")
+        lines.push("$name = $value")
+    }
+    joined(lines)
+}
+
+priv fn joined(lines: Vec<str>) -> str {
+    let out: str = ""
+    for l in lines { out.push("$l\n") }
+    out
+}
+
+/// Everything in the file at `path`; empty when there is none.
+pub fn read_settings(path: str) -> str needs { Os } {
+    let fd: i32 = Os.open("$path\0", 0x80000, 0) ?? return ""
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n: i64 = Os.read(fd, mut buf) ?? 0
+    let _ = Os.close(fd)
+    std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]).clone()
+}
+
+/// Writes it, and the folder if that is missing. Answers whether that worked.
+pub fn write_settings(path: str, text: str) -> bool needs { Os } {
+    let at: u64 = path.rfind("/") ?? return false
+    let _ = try Os.mkdir("${path[0..at]}\0", 0o755)
+    // Create, empty, write only, closed on exec.
+    let fd: i32 = Os.open("$path\0", 0x80000 | 0o1101, 0o644) ?? return false
+    let n: i64 = Os.write(fd, std.bytes.of_str(text)) ?? -1
+    let _ = Os.close(fd)
+    n == text.len().to_i64()
+}
+
+test "settings are read, and what makes no sense is named and left as usual" {
+    let (c, wrong): (CatWays, Vec<str>) = cat_ways("# hello\n[cat]\nenabled = off # not now\nspeed=1.75\n spawn = fixed\nposition = 20\nsize = 2")
+    assert !c.on && !c.random && c.speed == 1.75 && c.position == 20.0 && c.size == 2.0 && wrong.is_empty()
+    let (d, bad): (CatWays, Vec<str>) = cat_ways("[cat]\nspeed = fast\nspeed = 0\nspawn = left\ncolour = black\nhello\n[dog]\nspeed = 3")
+    assert d == CatWays.USUAL && bad.len() == 6
+    assert bad[0] == "line 2: speed has to be a number from 0.1 to 10, not \"fast\""
+    assert cat_ways("").1.is_empty()
+}
+
+test "one setting changes and the rest of the file stays" {
+    assert with_cat("", "enabled", "off") == "[cat]\nenabled = off\n"
+    assert with_cat("# mine\n[cat]\nspeed = 2\nenabled = on # or off\n\n", "enabled", "off") == "# mine\n[cat]\nspeed = 2\nenabled = off  # or off\n"
+    assert with_cat("[cat]\n# enabled = on\nspeed = 2", "enabled", "off") == "[cat]\nenabled = off\n# enabled = on\nspeed = 2\n"
+}

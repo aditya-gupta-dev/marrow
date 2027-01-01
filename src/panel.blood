@@ -1,0 +1,739 @@
+/// The panel: a mouth that opens under the bar and holds one section at a time, each with a single
+/// subject. It exists only while it is open.
+namespace marrow
+
+pub const PANEL_W: i32 = 400
+pub const HEAD_H: i32 = 68
+pub const JAW_H: i32 = 20
+/// Distance from the right edge of the screen.
+pub const PANEL_GAP: i32 = 12
+pub const PAD: i32 = 22
+pub const INNER: i32 = 356
+
+/// What the person is doing in the panel.
+pub struct Ui {
+    pub page: Page
+    /// Whose section it is, when it is not one of marrow's own.
+    pub component: str
+    /// The network, device or nothing that is unfolded.
+    pub pick: str
+    pub field: str
+    pub reveal: bool
+    pub scroll: i32
+    /// Where the pointer is, for whoever is watching it.
+    pub lx: i32
+    pub ly: i32
+    /// The keyboard has the focus, so it needs to be seen where it is.
+    pub keyed: bool
+}
+
+/// Everything marrow knows. Sources write it, surfaces read it.
+pub struct Model {
+    pub st: State
+    pub au: Pulse
+    pub wf: Wifi
+    pub bl: Blue
+    pub notes: Notes
+    pub keys: Keys
+    pub components: Vec<Component>
+    pub ui: Ui
+}
+
+pub fn Model.new() -> Model {
+    Model {
+        st: State.new(), au: Pulse.new(), wf: Wifi.new(), bl: Blue.new(), notes: Notes.new(), keys: Keys.new(), components: []
+        ui: Ui { page: .Sound, component: "", pick: "", field: "", reveal: false, scroll: 0, lx: 0, ly: 0, keyed: false }
+    }
+}
+
+pub fn Page.title(p: Page) -> str {
+    match p { .Sound => "Sound", .Wifi => "Wi-Fi", .Bluetooth => "Bluetooth", .Power => "Power", .Notices => "Notifications", .Keys => "Shortcuts", .Component => "" }
+}
+
+pub fn Model.heading(m: Model) -> str { if m.opened() is .Some(i) { m.components[i].title.clone() } else { m.ui.page.title() } }
+
+/// The icon in the bar a section hangs from.
+pub fn Page.icon(p: Page) -> Part {
+    match p { .Sound => .Speaker, .Wifi => .Wifi, .Bluetooth => .Bluetooth, .Power => .Battery, .Notices => .Bell, .Keys => .Number, .Component => .Component }
+}
+
+/// The switch in the corner: whether there is one, whether it is on, and what it says.
+priv fn head_switch(m: Model) -> (bool, bool, str) {
+    match m.ui.page {
+        .Wifi => (!m.wf.gone && (!m.wf.heard || !m.wf.dev.is_empty()), m.st.wifi_on, if m.st.wifi_on { "On" } else { "Off" })
+        .Bluetooth => (m.bl.exists(), m.st.bt_on, if m.st.bt_on { "On" } else { "Off" })
+        .Notices => (m.notes.mine, !m.notes.quiet, if m.notes.quiet { "Pop-ups off" } else { "Pop-ups on" })
+        .Component => if m.opened() is .Some(i) { (!m.components[i].now.turn.is_empty(), m.components[i].now.turned, m.components[i].now.word.clone()) } else { (false, false, "") }
+        _ => (false, false, "")
+    }
+}
+
+/// A paragraph in the panel, by number.
+priv fn said(m: Model, n: u32) -> str {
+    match n {
+        0 => m.wf.said.clone()
+        1 => m.bl.said.clone()
+        2 => "Another program shows the pop-ups. marrow lists them here, and takes over when that program stops."
+        3 => match m.ui.page {
+            .Wifi => if m.wf.gone { "NetworkManager is not running, so no network can be listed or joined." } else if !m.st.wifi_on { "Wi-Fi is off. The eye above switches it on." } else if m.wf.heard && m.wf.dev.is_empty() { "No Wi-Fi hardware was found." } else { "Listening for networks." }
+            .Bluetooth => if !m.bl.exists() { "No Bluetooth hardware was found." } else if !m.st.bt_on { "Bluetooth is off. The eye above switches it on." } else { "Listening for devices. Put yours in pairing mode." }
+            .Notices => "Nothing has been said."
+            .Sound => "There is no sound service. Start PipeWire to hear anything."
+            _ => "No shell shortcut is set. hyprland-keys.lua, next to marrow's README, has a set to start from."
+        }
+        4 => "Nothing is playing."
+        5 => "No program is listening."
+        6 => "This network needs a company or school account, which marrow cannot ask for. Use nmtui once; after that it is known here too."
+        7 => "This network uses WEP, which anyone can break. marrow does not join it."
+        8 => match m.bl.question {
+            .Match => "${m.bl.who()} shows a number. Is it this one?"
+            .Allow => "${m.bl.who()} wants to connect to this computer."
+            .Pin | .Passkey => "${m.bl.who()} asks for a code. It is on its screen or in its manual; often 0000."
+            _ => "Type this on ${m.bl.who()}, then press Enter there."
+        }
+        9 => "Connected by cable."
+        _ => ""
+    }
+}
+
+priv fn label(n: u32) -> str {
+    match n { 0 => "Output", 1 => "Input", 2 => "Playing", 3 => "Listening", 4 => "Power use", 5 => "In range", _ => "" }
+}
+
+priv fn button_label(m: Model, z: Zone) -> str {
+    match z.part {
+        .Join => if z.arg >= 1000 { "Connect" } else if m.wf.trying == m.wf.nets[z.arg.to_u64()].ssid { "Connecting" } else { "Connect" }
+        .Leave => "Disconnect"
+        .Forget => "Forget"
+        .Pair => "Pair"
+        .Yes => match m.bl.question { .Match => "It matches", .Allow => "Allow", _ => "Pair" }
+        .No => match m.bl.question { .Allow => "Refuse", _ => "Cancel" }
+        .ClearAll => "Clear all"
+        .Answer => if m.notes.all.get_view((z.arg >> 2).to_u64()) is .Some(n) { n.actions[(z.arg & 3).to_u64()].1.clone() } else { "" }
+        _ => ""
+    }
+}
+
+/// Collects rows from the top down.
+pub struct Rows {
+    pub y: i32
+    hover: Part
+    hover_arg: u32
+    keyed: bool
+}
+
+priv fn Rows.hot(r: Rows, part: Part, arg: u32) -> u64 { if r.hover == part && r.hover_arg == arg { 1 + lit(r.keyed) } else { 0 } }
+
+pub fn Rows.put(mut r: Rows, mut out: Vec<Zone>, part: Part, arg: u32, x: i32, w: i32, h: i32, s: u64) {
+    out.push(Zone { part, arg, r: rect(x, r.y, w, h), sig: sig(s, r.hot(part, arg)) })
+}
+
+priv fn Rows.say(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model, n: u32) needs { std.os.Libc } {
+    let s: str = said(m, n)
+    let lines: u64 = t.wrap(.Text, 15, s, INNER.to_f32(), 5).len()
+    r.put(mut out, .Say, n, PAD, INNER, lines.to_i32() * 20 + 4, sig_text(9, s))
+    r.y += lines.to_i32() * 20 + 12
+}
+
+priv fn Rows.head(mut r: Rows, mut out: Vec<Zone>, n: u32) {
+    r.put(mut out, .Label, n, PAD, INNER, 20, n.to_u64())
+    r.y += 24
+}
+
+/// Buttons side by side; `r.y` stays, so the caller steps over the whole row.
+priv fn Rows.buttons(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model, x: i32, parts: [(Part, u32)]) needs { std.os.Libc } {
+    let at: i32 = x
+    for (part, arg) in parts {
+        let z: Zone = Zone { part, arg, r: Rect.NONE, sig: 0 }
+        let s: str = t.fit(.Bold, 15, button_label(m, z), 150.0)
+        let w: i32 = t.measure(.Bold, 15, s).ceil().to_i32() + 26
+        r.put(mut out, part, arg, at, w, 30, sig_text(1, s))
+        at += w + 10
+    }
+}
+
+priv fn Rows.field(mut r: Rows, mut out: Vec<Zone>, m: Model, arg: u32) {
+    r.put(mut out, .Field, arg, PAD, INNER - 62, 34, sig(sig_text(1, m.ui.field), lit(m.ui.reveal)))
+    r.put(mut out, .Show, 0, PAD + INNER - 56, 56, 34, lit(m.ui.reveal))
+    r.y += 42
+}
+
+/// What there is to see when there is nothing to see.
+priv fn Rows.empty(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model, n: u32) needs { std.os.Libc } {
+    face_rows(mut r, mut out, m)
+    r.say(mut out, mut t, m, n)
+}
+
+pub fn face_rows(mut r: Rows, mut out: Vec<Zone>, m: Model) {
+    r.put(mut out, .Face, 0, PAD, INNER, 190, 1)
+    // Only the pupils follow the pointer, so only they are painted again.
+    out.push(Zone { part: .Face, arg: 1, r: face_eyes(rect(PAD, r.y, INNER, 190)), sig: sig(m.ui.lx.to_i64().to_u64(), m.ui.ly.to_i64().to_u64()) })
+    r.y += 204
+}
+
+priv const FACE: f32 = 186.0
+priv fn face_eyes(r: Rect) -> Rect { rect(r.x + r.w / 2 - 28, r.y + 34, 58, 24) }
+
+/// Lays the section out and answers how tall all of it is. Zones are in the surface's own
+/// coordinates; what scrolled away lies under the head or below the jaw.
+pub fn panel_zones(m: Model, mut t: Type, hover: Part, hover_arg: u32, mut out: Vec<Zone>) -> i32 needs { std.os.Libc } {
+    out.clear()
+    let r: Rows = Rows { y: HEAD_H - m.ui.scroll, hover, hover_arg, keyed: m.ui.keyed }
+    match m.ui.page {
+        .Sound => sound_rows(mut r, mut out, mut t, m)
+        .Wifi => wifi_rows(mut r, mut out, mut t, m)
+        .Bluetooth => blue_rows(mut r, mut out, mut t, m)
+        .Power => power_rows(mut r, mut out, m)
+        .Notices => notice_rows(mut r, mut out, mut t, m)
+        .Keys => key_rows(mut r, mut out, mut t, m)
+        .Component => component_rows(mut r, mut out, mut t, m)
+    }
+    // The head comes last: it lies over what scrolls beneath it, for the eye and for the pointer.
+    let (there, on, word): (bool, bool, str) = head_switch(m)
+    out.push(Zone { part: .Head, arg: 0, r: rect(0, 0, PANEL_W, HEAD_H - 6), sig: sig_text(1, m.heading()) })
+    if there {
+        let w: i32 = t.measure(.Text, 15, word).ceil().to_i32() + 38
+        out.push(Zone { part: .Switch, arg: 0, r: rect(PANEL_W - PAD - w, 24, w, 34), sig: sig(lit(on), r.hot(.Switch, 0)) })
+    }
+    r.y + m.ui.scroll + JAW_H + 4
+}
+
+/// Mute, level and figure on one line; the names below it say of what.
+priv fn level_row(mut r: Rows, mut out: Vec<Zone>, l: Level, mute: Part, level: Part, note: u32) {
+    let s: u64 = level_sig(l)
+    r.put(mut out, mute, 0, PAD - 6, 34, 32, s)
+    r.put(mut out, level, 0, PAD + 36, INNER - 36 - 62, 32, s)
+    r.put(mut out, .Note, note, PAD + INNER - 56, 56, 32, s)
+    r.y += 36
+}
+
+priv fn sound_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    if !m.st.out.known && !m.st.mic.known {
+        r.empty(mut out, mut t, m, 3)
+        return
+    }
+    if m.st.out.known {
+        r.head(mut out, 0)
+        level_row(mut r, mut out, m.st.out, .OutMute, .OutLevel, 0)
+        choices(mut r, mut out, m.au.sinks, m.au.sink, .OutPick)
+        r.y += 10
+    }
+    r.head(mut out, 2)
+    if m.au.streams.is_empty() { r.say(mut out, mut t, m, 4) }
+    programs(mut r, mut out, m.au.streams, .AppMute, .AppLevel)
+    r.y += 12
+    if m.st.mic.known {
+        r.head(mut out, 1)
+        level_row(mut r, mut out, m.st.mic, .MicMute, .MicLevel, 1)
+        choices(mut r, mut out, m.au.sources, m.au.source, .MicPick)
+        r.y += 10
+    }
+    r.head(mut out, 3)
+    if m.au.recorders.is_empty() { r.say(mut out, mut t, m, 5) }
+    programs(mut r, mut out, m.au.recorders, .RecMute, .RecLevel)
+}
+
+priv fn choices(mut r: Rows, mut out: Vec<Zone>, all: [Device], chosen: str, part: Part) {
+    for i in 0..all.len() {
+        r.put(mut out, part, i.to_u32(), PAD, INNER, 28, sig(sig_text(1, all[i].name), lit(all[i].id == chosen)))
+        r.y += 28
+    }
+    r.y += 4
+}
+
+priv fn programs(mut r: Rows, mut out: Vec<Zone>, all: [Device], mute: Part, level: Part) {
+    for i in 0..all.len() {
+        let s: u64 = sig_text(sig(all[i].level.to_u64(), lit(all[i].muted)), all[i].name)
+        r.put(mut out, mute, i.to_u32(), PAD - 6, 182, 30, s)
+        r.put(mut out, level, i.to_u32(), PAD + 186, INNER - 186, 30, s)
+        r.y += 32
+    }
+}
+
+priv fn wifi_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    if m.st.wired { r.say(mut out, mut t, m, 9) }
+    if !m.st.wifi_on || m.wf.nets.is_empty() {
+        r.empty(mut out, mut t, m, 3)
+        return
+    }
+    for i in 0..m.wf.nets.len() {
+        let n: view Net = m.wf.nets.get_view(i) ?? continue
+        let a: u32 = i.to_u32()
+        let trying: bool = m.wf.trying == n.ssid
+        let open: bool = m.ui.pick == n.ssid
+        let s: u64 = sig(sig_text(n.strength.to_u64(), n.ssid), lit(n.here) * 16 + lit(n.known) * 8 + lit(trying) * 4 + lit(open) * 2 + lit(n.lock == .Open || n.lock == .Owe))
+        r.put(mut out, .Net, a, PAD - 8, INNER + 16, 36, s)
+        r.y += 38
+        if m.wf.said_of == n.ssid && !m.wf.said.is_empty() { r.say(mut out, mut t, m, 0) }
+        if !open { continue }
+        if n.here {
+            r.buttons(mut out, mut t, m, PAD, [(.Leave, a), (.Forget, a)])
+            r.y += 42
+        } else if n.lock.unsupported() && !n.known {
+            r.say(mut out, mut t, m, if n.lock == .Wep { 7 } else { 6 })
+        } else {
+            // A known network has its password, unless that one was just turned down.
+            if m.asks_password(i) { r.field(mut out, m, a) }
+            if n.known { r.buttons(mut out, mut t, m, PAD, [(.Join, a), (.Forget, a)]) } else { r.buttons(mut out, mut t, m, PAD, [(.Join, a)]) }
+            r.y += 42
+        }
+    }
+}
+
+/// Whether network `i` needs its password typed.
+pub fn Model.asks_password(m: Model, i: u64) -> bool {
+    let n: view Net = m.wf.nets.get_view(i) ?? return false
+    n.lock.wants_password() && !n.here && (!n.known || (m.wf.said_of == n.ssid && m.wf.said.starts_with("The password")))
+}
+
+priv fn blue_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    // Whoever asks from outside the list is heard first; the others ask from where they stand.
+    if m.bl.question != .None && m.bl.find(m.bl.about) is .None { question_rows(mut r, mut out, mut t, m) }
+    if m.bl.said_of.is_empty() && !m.bl.said.is_empty() { r.say(mut out, mut t, m, 1) }
+    if !m.st.bt_on || m.bl.gadgets.is_empty() {
+        r.empty(mut out, mut t, m, 3)
+        return
+    }
+    let strangers: bool = false
+    for i in 0..m.bl.gadgets.len() {
+        let g: view Gadget = m.bl.gadgets.get_view(i) ?? continue
+        let a: u32 = i.to_u32()
+        if !g.paired && !strangers {
+            strangers = true
+            if i > 0 {
+                r.y += 8
+                r.head(mut out, 5)
+            }
+        }
+        let open: bool = m.ui.pick == g.path
+        let busy: bool = m.bl.busy == g.path
+        let s: u64 = sig(sig_text(sig_text(g.charge.to_u64() * 64 + g.icon.to_u64(), g.name), if busy { m.bl.doing } else { "" }), lit(g.connected) * 4 + lit(g.paired) * 2 + lit(open))
+        r.put(mut out, .Device, a, PAD - 8, INNER + 16, 36, s)
+        r.y += 38
+        if m.bl.said_of == g.path && !m.bl.said.is_empty() { r.say(mut out, mut t, m, 1) }
+        if m.bl.question != .None && m.bl.about == g.path {
+            question_rows(mut r, mut out, mut t, m)
+            continue
+        }
+        if !open { continue }
+        if busy { r.buttons(mut out, mut t, m, PAD, [(.No, 0)]) } else if g.connected { r.buttons(mut out, mut t, m, PAD, [(.Leave, a), (.Forget, a)]) } else if g.paired { r.buttons(mut out, mut t, m, PAD, [(.Join, a + 1000), (.Forget, a)]) } else { r.buttons(mut out, mut t, m, PAD, [(.Pair, a)]) }
+        r.y += 42
+    }
+}
+
+priv fn question_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    r.say(mut out, mut t, m, 8)
+    if !m.bl.code.is_empty() {
+        r.put(mut out, .Note, 2, PAD, INNER, 50, sig_text(1, m.bl.code))
+        r.y += 56
+    }
+    if m.bl.question is .Pin | .Passkey { r.field(mut out, m, 1000) }
+    if m.bl.question == .Show { r.buttons(mut out, mut t, m, PAD, [(.No, 0)]) } else { r.buttons(mut out, mut t, m, PAD, [(.Yes, 0), (.No, 0)]) }
+    r.y += 42
+}
+
+priv fn power_rows(mut r: Rows, mut out: Vec<Zone>, m: Model) {
+    let b: Battery = m.st.battery
+    if b.present {
+        r.put(mut out, .Supply, 0, PAD, INNER, 74, sig(sig(b.percent.to_u64(), b.minutes.to_u64()), sig(b.power.to_u64(), if b.charge == .Draining { 0 } else if b.charge == .Charging { 1 } else { 2 })))
+        r.y += 88
+    }
+    if m.st.has_light {
+        r.put(mut out, .Note, 3, PAD, INNER, 32, m.st.light.to_u64())
+        r.y += 32
+        r.put(mut out, .LightLevel, 0, PAD, INNER, 22, m.st.light.to_u64())
+        r.y += 36
+    }
+    if m.st.key_light_max > 0 {
+        r.put(mut out, .Note, 4, PAD, INNER, 32, m.st.key_light.to_u64())
+        r.y += 32
+        let steps: i32 = m.st.key_light_max.to_i32()
+        for i in 1..=steps {
+            let x: i32 = PAD + (i - 1) * INNER / steps
+            r.put(mut out, .KeyLightStep, i.to_u32(), x, INNER / steps - 6, 22, lit(m.st.key_light >= i.to_u32()))
+        }
+        r.y += 36
+    }
+    if m.st.profile > 0 {
+        r.head(mut out, 4)
+        for i in 1..=3u32 {
+            r.put(mut out, .Profile, i, PAD, INNER, 30, lit(m.st.profile == i))
+            r.y += 30
+        }
+    }
+}
+
+priv fn notice_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    if !m.notes.mine { r.say(mut out, mut t, m, 2) }
+    if m.notes.all.is_empty() {
+        r.empty(mut out, mut t, m, 3)
+        return
+    }
+    for i in 0..m.notes.all.len() {
+        let n: view Note = m.notes.all.get_view(i) ?? continue
+        let h: i32 = note_height(n) + 14
+        r.y += 2
+        note_zones(mut r, mut out, mut t, m, i, PAD, INNER, h)
+        r.y += h
+    }
+    r.y += 6
+    r.buttons(mut out, mut t, m, PAD, [(.ClearAll, 0)])
+    r.y += 38
+}
+
+pub fn note_height(n: Note) -> i32 { 46 + n.lines.len().to_i32() * 20 + (if n.actions.is_empty() { 0 } else { 40 }) }
+
+/// One note, in the list or as a pop-up, with everything on it that can be clicked.
+priv fn note_zones(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model, i: u64, x: i32, w: i32, h: i32) needs { std.os.Libc } {
+    let n: view Note = m.notes.all.get_view(i) ?? return
+    let a: u32 = i.to_u32()
+    let y: i32 = r.y
+    r.put(mut out, .Notice, a, x, w, h, sig(n.id.to_u64() * 8 + n.lines.len(), sig_text(sig_text(1, n.at), n.title)))
+    r.put(mut out, .Dismiss, a, x + w - 26, 26, 26, n.id.to_u64())
+    if n.actions.is_empty() { return }
+    r.y = y + 50 + n.lines.len().to_i32() * 20
+    let all: Vec<(Part, u32)> = []
+    for j in 0..n.actions.len() { all.push((.Answer, a << 2 | j.to_u32())) }
+    r.buttons(mut out, mut t, m, x, all)
+    r.y = y
+}
+
+priv fn key_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    if m.keys.binds.is_empty() {
+        r.empty(mut out, mut t, m, 3)
+        return
+    }
+    for i in 0..m.keys.binds.len() {
+        let b: view Bind = m.keys.binds.get_view(i) ?? continue
+        r.put(mut out, .Bind, i.to_u32(), PAD, INNER, 46, sig(sig_text(1, b.combo), lit(m.keys.is_off(b.combo))))
+        r.y += 50
+    }
+}
+
+/// Where along a level zone `x` falls, as a fraction.
+pub fn along(r: Rect, x: i32) -> f32 { unit((x - r.x).to_f32() / imax(1, r.w - 1).to_f32()) }
+
+// ---- Painting
+
+/// Paints what `c` looks at of a panel that stands open `shown` pixels. `shift` is where it starts
+/// on the screen: its upper teeth are the bar's own.
+pub fn draw_panel(mut c: Canvas, mut t: Type, m: Model, zones: [Zone], w: i32, shown: i32, shift: i32, hover: Part, hover_arg: u32) needs { std.os.Libc } {
+    if c.at.y >= shown { return }
+    c.tape(rect(0, 0, w, shown), 23)
+    for z in zones {
+        if z.part is .Head | .Switch || !z.r.meets(c.at) { continue }
+        let hot: bool = hover == z.part && hover_arg == z.arg
+        draw_row(mut c, mut t, m, z, hot)
+        if hot && m.ui.keyed { focus(mut c, z.r) }
+    }
+    if c.at.y < HEAD_H - 6 {
+        c.tape(rect(0, 0, w, HEAD_H - 6), 23)
+        c.teeth(rect(0, 0, w, HEAD_H), 0, 1, shift, JAW_SEED, TEETH)
+        let (there, on, word): (bool, bool, str) = head_switch(m)
+        let name: str = t.fit(.Display, 38, m.heading(), if there { 220.0 } else { INNER.to_f32() })
+        let _ = c.title(mut t, 38, PAD.to_f32(), 52, name, WHITE)
+        if there {
+            let hot: bool = hover == .Switch
+            c.write_right(mut t, .Text, 15, w - PAD - 30, 47, word, if hot { WHITE } else { GREY })
+            c.eye((w - PAD - 12).to_f32(), 41.0, 11.0, if on { 1.0 } else { 0.1 }, if on { BONE } else if hot { BONE } else { GREY }, if on { RED } else { 0 })
+            if hot && m.ui.keyed { for z in zones { if z.part == .Switch { focus(mut c, z.r) } } }
+        }
+    }
+    c.lower_jaw(w, shown, shift, 77)
+}
+
+/// Where the keyboard is: four corners, like the frame in a viewfinder.
+priv fn focus(mut c: Canvas, r: Rect) {
+    for (x, dx) in [(r.x, 0i32), (r.right() - 9, 7i32)] {
+        for (y, dy) in [(r.y, 0i32), (r.bottom() - 9, 7i32)] {
+            c.fill(rect(x, y + dy, 9, 2), WHITE)
+            c.fill(rect(x + dx, y, 2, 9), WHITE)
+        }
+    }
+}
+
+priv fn device_name(all: [Device], i: u32) -> str { if i.to_u64() < all.len() { all[i.to_u64()].name.clone() } else { "" } }
+
+priv fn draw_row(mut c: Canvas, mut t: Type, m: Model, z: Zone, hot: bool) needs { std.os.Libc } {
+    let r: Rect = z.r
+    let fx: f32 = r.x.to_f32()
+    let st: view State = m.st
+    match z.part {
+        .Label => { let _ = c.write(mut t, .Text, 15, fx, r.y + 14, label(z.arg), GREY) }
+        .Say => {
+            let y: i32 = r.y + 14
+            for l in t.wrap(.Text, 15, said(m, z.arg), r.w.to_f32(), 5) {
+                let _ = c.write(mut t, .Text, 15, fx, y, l, if z.arg < 2 { 0xf0695c } else if z.arg == 8 { BONE } else { GREY })
+                y += 20
+            }
+        }
+        .Face => if z.arg == 0 { c.face(fx + r.w.to_f32() * 0.5, r.y.to_f32() + 4.0, FACE, m.ui.lx.to_f32() / 8.0, m.ui.ly.to_f32() / 8.0) }
+        .Note => draw_note_row(mut c, mut t, m, z)
+        .OutMute => mute_icon(mut c, mut t, ICON_SPEAKER, r, st.out, hot)
+        .MicMute => mute_icon(mut c, mut t, ICON_MIC, r, st.mic, hot)
+        .OutLevel => c.gutter(rect(r.x, r.y + 10, r.w, 12), if st.out.muted { 0.0 } else { st.out.percent().to_f32() / 100.0 }, hot)
+        .MicLevel => c.gutter(rect(r.x, r.y + 10, r.w, 12), if st.mic.muted { 0.0 } else { st.mic.percent().to_f32() / 100.0 }, hot)
+        .OutPick => choice(mut c, mut t, r, device_name(m.au.sinks, z.arg), z.arg.to_u64() < m.au.sinks.len() && m.au.sinks[z.arg.to_u64()].id == m.au.sink, hot)
+        .MicPick => choice(mut c, mut t, r, device_name(m.au.sources, z.arg), z.arg.to_u64() < m.au.sources.len() && m.au.sources[z.arg.to_u64()].id == m.au.source, hot)
+        .Profile => choice(mut c, mut t, r, match z.arg { 1 => "Save power", 2 => "Balanced", _ => "Performance" }, st.profile == z.arg, hot)
+        .AppMute => if m.au.streams.get_view(z.arg.to_u64()) is .Some(d) { program_name(mut c, mut t, r, ICON_SPEAKER, d, "", hot) }
+        .RecMute => if m.au.recorders.get_view(z.arg.to_u64()) is .Some(d) { program_name(mut c, mut t, r, ICON_MIC, d, if m.au.hears_mic(d) { "" } else { "the output" }, hot) }
+        .AppLevel => if m.au.streams.get_view(z.arg.to_u64()) is .Some(d) { program_level(mut c, mut t, r, d, hot) }
+        .RecLevel => if m.au.recorders.get_view(z.arg.to_u64()) is .Some(d) { program_level(mut c, mut t, r, d, hot) }
+        .LightLevel => c.gutter(rect(r.x, r.y + 5, r.w, 12), st.light.to_f32() / 100.0, hot)
+        .KeyLightStep => c.gutter(rect(r.x, r.y + 5, r.w, 12), if st.key_light >= z.arg { 1.0 } else { 0.0 }, hot, false)
+        .Supply => draw_supply(mut c, mut t, r, st.battery)
+        .Net => if m.wf.nets.get_view(z.arg.to_u64()) is .Some(n) {
+            let trying: bool = m.wf.trying == n.ssid
+            row_ground(mut c, r, hot, m.ui.pick == n.ssid)
+            c.vessel(mut t, ICON_WIFI, 20, r.x + 8, r.y + 8, 0.2 + n.strength.to_f32() / 125.0, 0x45423d)
+            let end: i32 = r.right() - 8
+            let word: str = if trying { "Connecting" } else if n.here { "Connected" } else if n.known { "Saved" } else { "" }
+            if !word.is_empty() {
+                c.write_right(mut t, .Text, 15, end, r.y + 23, word, if n.here { 0xf0695c } else { GREY })
+                end -= t.measure(.Text, 15, word).to_i32() + 10
+            } else if !(n.lock is .Open | .Owe) {
+                c.mark(mut t, ICON_LOCK, 14, end - 14, r.y + 10, GREY)
+                end -= 24
+            }
+            row_name(mut c, mut t, r, end, n.ssid, n.here || n.known || hot)
+        }
+        .Device => if m.bl.gadgets.get_view(z.arg.to_u64()) is .Some(g) {
+            row_ground(mut c, r, hot, m.ui.pick == g.path)
+            c.mark(mut t, g.icon, 20, r.x + 8, r.y + 8, if g.connected { RED } else { GREY })
+            let word: str = if m.bl.busy == g.path { m.bl.doing.clone() } else if g.connected { if g.charge > 100 { "Connected" } else { "${g.charge}%" } } else if g.paired { "Paired" } else { "" }
+            c.write_right(mut t, .Text, 15, r.right() - 8, r.y + 23, word, if g.connected { 0xf0695c } else { GREY })
+            let end: i32 = r.right() - 18 - t.measure(.Text, 15, word).to_i32()
+            row_name(mut c, mut t, r, end, g.name, g.paired || hot)
+        }
+        .Field => draw_field(mut c, mut t, r, m.ui.field, if m.ui.page == .Bluetooth { "Type the code" } else { "Type the password" }, m.ui.reveal || m.ui.page == .Bluetooth, true)
+        .Plain | .Use | .Slide | .Line => draw_widget(mut c, mut t, m, z, hot)
+        .Show => c.write_right(mut t, .Text, 15, r.right(), r.y + 22, if m.ui.reveal { "Hide" } else { "Show" }, if hot { WHITE } else { GREY })
+        .Join | .Pair | .Yes => button(mut c, mut t, r, button_label(m, z), true, hot)
+        .Leave | .Forget | .No | .ClearAll | .Answer => button(mut c, mut t, r, button_label(m, z), false, hot)
+        .Notice => if m.notes.all.get_view(z.arg.to_u64()) is .Some(n) {
+            c.fill(rect(r.x, r.bottom() - 2, r.w, 1), ASH)
+            draw_note(mut c, mut t, n, r, if n.urgency == 2 { 0xf0695c } else { WHITE }, GREY, BONE)
+        }
+        .Dismiss => c.mark(mut t, ICON_CLOSE, 13, r.x + 9, r.y + 4, if hot { RED } else { GREY })
+        .Bind => if m.keys.binds.get_view(z.arg.to_u64()) is .Some(b) {
+            let off: bool = m.keys.is_off(b.combo)
+            let _ = c.write(mut t, .Bold, 15, fx, r.y + 16, b.text, if off { GREY } else if hot { WHITE } else { BONE })
+            let _ = c.write(mut t, .Text, 15, fx, r.y + 35, spoken(b), if off { 0x5f5c55 } else { GREY })
+            c.eye((r.right() - 12).to_f32(), r.y.to_f32() + 20.0, 9.0, if off { 0.1 } else { 1.0 }, if off && !hot { GREY } else { BONE }, if off { 0 } else { RED })
+        }
+        _ => {}
+    }
+}
+
+/// A whole shortcut the way it is printed on the keys.
+pub fn spoken(b: Bind) -> str {
+    let out: str = ""
+    for (bit, name) in [(64u32, "Super"), (4u32, "Ctrl"), (8u32, "Alt"), (1u32, "Shift"), (128u32, "Mod5"), (32u32, "Mod3")] {
+        if b.mods & bit != 0 { out.push("$name + ") }
+    }
+    out.push(key_label(b.key))
+    out
+}
+
+pub fn row_ground(mut c: Canvas, r: Rect, hot: bool, open: bool) {
+    if hot { c.brush(rect(r.x, r.y + 1, r.w - 4, r.h - 2), 0x26241f, 53) } else if open { c.brush(rect(r.x, r.y + 1, r.w - 4, r.h - 2), 0x1b1a17, 53) }
+}
+
+priv fn row_name(mut c: Canvas, mut t: Type, r: Rect, end: i32, name: str, strong: bool) needs { std.os.Libc } {
+    let s: str = t.fit(.Bold, 16, name, (end - r.x - 40).to_f32())
+    let _ = c.write(mut t, .Bold, 16, r.x.to_f32() + 40.0, r.y + 23, s, if strong { WHITE } else { 0xb9b5a8 })
+}
+
+priv fn draw_note_row(mut c: Canvas, mut t: Type, m: Model, z: Zone) needs { std.os.Libc } {
+    let r: Rect = z.r
+    let st: view State = m.st
+    match z.arg {
+        0 => level_note(mut c, mut t, r, st.out)
+        1 => level_note(mut c, mut t, r, st.mic)
+        2 => { let _ = c.title(mut t, 50, r.x.to_f32(), r.y + 38, m.bl.code, WHITE) }
+        3 => {
+            c.vessel(mut t, ICON_SUN, 22, r.x - 1, r.y + 4, st.light.to_f32() / 100.0, 0x55524b)
+            let _ = c.write(mut t, .Bold, 16, r.x.to_f32() + 34.0, r.y + 22, "Screen", BONE)
+            c.write_right(mut t, .Display, 25, r.right(), r.y + 24, "${st.light}%", WHITE)
+        }
+        _ => {
+            c.vessel(mut t, ICON_KEYS, 22, r.x - 1, r.y + 4, st.key_light.to_f32() / st.key_light_max.to_f32(), 0x55524b)
+            let _ = c.write(mut t, .Bold, 16, r.x.to_f32() + 34.0, r.y + 22, "Keyboard light", BONE)
+            c.write_right(mut t, .Text, 15, r.right(), r.y + 22, if st.key_light == 0 { "Off" } else { "${st.key_light} of ${st.key_light_max}" }, GREY)
+        }
+    }
+}
+
+priv fn level_note(mut c: Canvas, mut t: Type, r: Rect, l: Level) needs { std.os.Libc } {
+    if l.muted { c.write_right(mut t, .Text, 15, r.right(), r.y + 22, "Muted", GREY) } else { c.write_right(mut t, .Display, 25, r.right(), r.y + 24, "${l.percent()}%", WHITE) }
+}
+
+priv fn mute_icon(mut c: Canvas, mut t: Type, icon: u32, r: Rect, l: Level, hot: bool) needs { std.os.Libc } {
+    c.vessel(mut t, icon, 22, r.x + 5, r.y + 4, if l.muted { 0.0 } else { l.percent().to_f32() / 100.0 }, if hot { BONE } else { 0x55524b })
+    if l.muted { strike(mut c, r.x + 2, r.y + 5) }
+}
+
+/// One of several, of which one is chosen: the chosen one is looking.
+pub fn choice(mut c: Canvas, mut t: Type, r: Rect, name: str, on: bool, hot: bool) needs { std.os.Libc } {
+    c.eye(r.x.to_f32() + 10.0, r.y.to_f32() + 14.0, 7.0, if on { 1.0 } else { 0.08 }, if on { BONE } else if hot { BONE } else { 0x6a675f }, if on { RED } else { 0 })
+    let s: str = t.fit(.Text, 16, name, (r.w - 36).to_f32())
+    let _ = c.write(mut t, .Text, 16, r.x.to_f32() + 34.0, r.y + 19, s, if on || hot { WHITE } else { GREY })
+}
+
+priv fn program_name(mut c: Canvas, mut t: Type, r: Rect, icon: u32, d: Device, hears: str, hot: bool) needs { std.os.Libc } {
+    c.vessel(mut t, icon, 18, r.x + 7, r.y + 6, if d.muted { 0.0 } else { d.level.to_f32() / 65536.0 }, if hot { BONE } else { 0x55524b })
+    if d.muted { strike(mut c, r.x + 2, r.y + 5) }
+    let name: str = if hears.is_empty() { d.name.clone() } else { "${d.name}, $hears" }
+    let s: str = t.fit(.Text, 16, name, (r.w - 44).to_f32())
+    let _ = c.write(mut t, .Text, 16, r.x.to_f32() + 40.0, r.y + 21, s, if d.muted { GREY } else if hot { WHITE } else { BONE })
+}
+
+priv fn program_level(mut c: Canvas, mut t: Type, r: Rect, d: Device, hot: bool) needs { std.os.Libc } {
+    c.gutter(rect(r.x, r.y + 11, r.w, 8), if d.muted { 0.0 } else { d.level.to_f32() / 65536.0 }, hot)
+}
+
+priv fn draw_supply(mut c: Canvas, mut t: Type, r: Rect, b: Battery) needs { std.os.Libc } {
+    let low: bool = b.charge == .Draining && b.percent <= 20
+    let figure: str = "${b.percent}%"
+    let w: f32 = t.measure(.Display, 75, figure)
+    if low { c.brush(rect(r.x - 6, r.y + 2, w.to_i32() + 14, 60), RED) }
+    let at: f32 = (if low { c.write(mut t, .Display, 75, r.x.to_f32(), r.y + 54, figure, 0x000000) } else { c.title(mut t, 75, r.x.to_f32(), r.y + 54, figure, WHITE) }) + 20.0
+    let time: str = if b.minutes == 0 { "" } else { span_text(b.minutes) }
+    let s: str = match b.charge {
+        .Full => "Plugged in"
+        .Charging => if time.is_empty() { "Charging" } else { "Full in $time" }
+        .Draining => if time.is_empty() { "On battery" } else { "$time left" }
+    }
+    let _ = c.write(mut t, .Bold, 16, at, r.y + 26, s, BONE)
+    let flow: str = if b.power == 0 { "" } else if b.charge == .Draining { "Using ${b.power / 10}.${b.power % 10} W. " } else { "Taking ${b.power / 10}.${b.power % 10} W. " }
+    let worn: str = if b.health == 0 { "" } else { "Holds ${b.health}% of new." }
+    let _ = c.write(mut t, .Text, 14, at, r.y + 47, "$flow$worn", GREY)
+}
+
+/// Something typed. In a secret each letter is an eye until it is asked to show itself.
+pub fn draw_field(mut c: Canvas, mut t: Type, r: Rect, text: str, ask: str, plain: bool, live: bool) needs { std.os.Libc } {
+    c.fill(r, 0x000000)
+    c.fill(rect(r.x, r.bottom() - 2, r.w, 2), if live { BONE } else { 0x55524b })
+    let x: f32 = r.x.to_f32() + 10.0
+    let end: f32 = x
+    if text.is_empty() {
+        c.write_fit(mut t, .Text, 15, x + 8.0, r.y + 21, ask, (r.w - 30).to_f32(), GREY)
+    } else if plain {
+        // The end of a long one matters more than its start: that is where you are typing.
+        let s: str = text.clone()
+        while s.len() > 1 && t.measure(.Text, 16, s) > (r.w - 26).to_f32() { s = s[1..].clone() }
+        end = c.write(mut t, .Text, 16, x, r.y + 22, s, WHITE)
+    } else {
+        let fits: u64 = ((r.w - 26) / 13).to_u64()
+        let n: u64 = if text.len() < fits { text.len() } else { fits }
+        for i in 0..n { c.eye(x + 5.0 + i.to_f32() * 13.0, r.y.to_f32() + 16.0, 4.5, 1.0, BONE, 0) }
+        end = x + n.to_f32() * 13.0
+    }
+    if live { c.fill(rect(end.to_i32() + 1, r.y + 7, 2, 18), RED) }
+}
+
+/// A button is a stroke of ink: bone for what you came for, ash for the rest, red under the pointer.
+pub fn button(mut c: Canvas, mut t: Type, r: Rect, name: str, main: bool, hot: bool) needs { std.os.Libc } {
+    c.brush(rect(r.x, r.y, r.w, r.h), if hot { RED } else if main { BONE } else { 0x35332f }, 3, 9)
+    let s: str = t.fit(.Bold, 15, name, 150.0)
+    let _ = c.write(mut t, .Bold, 15, r.x.to_f32() + 13.0, r.y + 20, s, if hot || main { 0x000000 } else { BONE })
+}
+
+priv fn draw_note(mut c: Canvas, mut t: Type, n: Note, r: Rect, loud: u32, soft: u32, ink: u32) needs { std.os.Libc } {
+    let fx: f32 = r.x.to_f32()
+    let app: str = t.fit(.Text, 14, if n.app.is_empty() { "A program" } else { n.app }, 200.0)
+    let at: f32 = c.write(mut t, .Text, 14, fx, r.y + 15, app, soft)
+    let _ = c.write(mut t, .Text, 14, at + 10.0, r.y + 15, n.at, soft)
+    let title: str = t.fit(.Bold, 17, n.title, r.w.to_f32())
+    let _ = c.write(mut t, .Bold, 17, fx, r.y + 36, title, loud)
+    let y: i32 = r.y + 57
+    for l in n.lines {
+        let _ = c.write(mut t, .Text, 15, fx, y, l, ink)
+        y += 20
+    }
+}
+
+pub fn span_text(minutes: u32) -> str {
+    if minutes < 60 { "$minutes min" } else { "${minutes / 60} h ${minutes % 60} min" }
+}
+
+// ---- What floats: a level a key just changed, and notes that just came in
+
+pub const OSD_W: i32 = 330
+pub const OSD_H: i32 = 74
+
+pub fn draw_osd(mut c: Canvas, mut t: Type, st: State, what: Part, w: i32, h: i32) needs { std.os.Libc } {
+    c.tape(rect(0, 0, w, h), 29)
+    c.lower_jaw(w, h, 0, 78)
+    let (icon, level, word, off): (u32, f32, str, bool) = match what {
+        .Mic => (ICON_MIC, st.mic.percent().to_f32() / 100.0, "${st.mic.percent()}", st.mic.muted)
+        .Light => (ICON_SUN, st.light.to_f32() / 100.0, "${st.light}", false)
+        .KeyLightStep => (ICON_KEYS, st.key_light.to_f32() / imax(1, st.key_light_max.to_i32()).to_f32(), "${st.key_light}", false)
+        _ => (ICON_SPEAKER, st.out.percent().to_f32() / 100.0, "${st.out.percent()}", st.out.muted)
+    }
+    c.vessel(mut t, icon, 26, 18, 16, if off { 0.0 } else { level }, 0x55524b)
+    if off {
+        strike(mut c, 16, 19)
+        let _ = c.write(mut t, .Bold, 17, 62.0, 35, "Muted", BONE)
+        return
+    }
+    c.gutter(rect(62, 22, w - 62 - 76, 14), level, true)
+    let tw: f32 = t.measure(.Display, 50, word)
+    let _ = c.title(mut t, 50, (w - 16).to_f32() - tw, 45, word, WHITE)
+}
+
+pub const POPUP_W: i32 = 372
+pub const POPUP_H: i32 = 540
+/// How wide a note's text may run, in the list and in a pop-up alike.
+pub const NOTE_ROOM: f32 = 330.0
+
+/// Stacks the pop-ups and answers how tall the stack is.
+pub fn popup_zones(m: Model, mut t: Type, hover: Part, hover_arg: u32, mut out: Vec<Zone>) -> i32 needs { std.os.Libc } {
+    out.clear()
+    let r: Rows = Rows { y: 0, hover, hover_arg, keyed: false }
+    for i in m.notes.popups() {
+        let n: view Note = m.notes.all.get_view(i) ?? continue
+        let h: i32 = note_height(n) + 30
+        if r.y + h > POPUP_H { break }
+        out.push(Zone { part: .Back, arg: i.to_u32(), r: rect(0, r.y, POPUP_W, h), sig: n.id.to_u64() })
+        r.y += 10
+        note_zones(mut r, mut out, mut t, m, i, 18, POPUP_W - 36, h - 24)
+        r.y += h
+    }
+    r.y
+}
+
+pub fn draw_popups(mut c: Canvas, mut t: Type, m: Model, zones: [Zone], hover: Part, hover_arg: u32) needs { std.os.Libc } {
+    for z in zones {
+        if !z.r.meets(c.at) { continue }
+        let hot: bool = hover == z.part && hover_arg == z.arg
+        let i: u64 = if z.part == .Answer { (z.arg >> 2).to_u64() } else { z.arg.to_u64() }
+        let n: view Note = m.notes.all.get_view(i) ?? continue
+        // What cannot wait is a sheet of red with black ink on it.
+        let alarm: bool = n.urgency == 2
+        match z.part {
+            .Back => {
+                if alarm { c.fill(z.r, RED) } else { c.tape(z.r, 29) }
+                c.teeth(z.r, z.r.bottom(), -1, 0, 40 + n.id, 14.0)
+                if !alarm {
+                    c.fill(rect(0, z.r.y, 1, z.r.h), ASH)
+                    c.fill(rect(z.r.right() - 1, z.r.y, 1, z.r.h), ASH)
+                    c.fill(rect(0, z.r.y, z.r.w, 1), ASH)
+                }
+            }
+            .Notice => draw_note(mut c, mut t, n, z.r, if alarm { 0x000000 } else { WHITE }, if alarm { 0x2a0704 } else { GREY }, if alarm { 0x120202 } else { BONE })
+            .Dismiss => c.mark(mut t, ICON_CLOSE, 13, z.r.x + 9, z.r.y + 4, if alarm { 0x000000 } else if hot { RED } else { GREY })
+            .Answer => if alarm {
+                c.brush(z.r, if hot { WHITE } else { 0x000000 }, 3, 9)
+                let s: str = t.fit(.Bold, 15, button_label(m, z), 150.0)
+                let _ = c.write(mut t, .Bold, 15, z.r.x.to_f32() + 13.0, z.r.y + 20, s, if hot { 0x000000 } else { WHITE })
+            } else { button(mut c, mut t, z.r, button_label(m, z), false, hot) }
+            _ => {}
+        }
+    }
+}
+
+test "a span of minutes reads as hours and minutes" {
+    assert span_text(59) == "59 min" && span_text(176) == "2 h 56 min"
+}

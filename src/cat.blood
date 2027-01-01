@@ -1,0 +1,611 @@
+/// The cat that comes for closed windows. It rises at the lower edge of the screen and opens its
+/// mouth, and the window is drawn into it, narrow end first, as the last picture of it bends. Every
+/// frame follows from its age. The cat has a small surface of its own, and the window lies on
+/// another one below it, which a large window fills with a quarter of the pixels only, so that a
+/// frame takes about a millisecond whatever the rate of the screen.
+namespace marrow
+
+/// How long all of it lasts at the usual speed, in milliseconds.
+pub const CAT_LIFE: f32 = 1340.0
+/// When the window starts to bend, when it starts to slide and when the last of it is in.
+priv const BEND: f32 = 110.0
+priv const SLIDE: f32 = 410.0
+priv const GULP: f32 = 790.0
+/// When the cat leaves.
+priv const LEAVE: f32 = 1110.0
+/// Half as wide as its head, at the usual size.
+pub const CAT_R: f32 = 74.0
+
+priv const FUR: u32 = 0x0d0c0b
+priv const THROAT: u32 = 0x2b0705
+
+/// The last picture of a window, in memory that is shared with the compositor.
+pub struct Photo {
+    /// The compositor's objects for it, while it is being taken.
+    pub frame: u32
+    pub buf: u32
+    /// The buffer that shows it as it is, until the window bends.
+    pub show: u32
+    pub fd: i32
+    pub w: i32
+    pub h: i32
+    pub stride: i32
+    /// Upside down; blue where red should be.
+    pub flip: bool
+    pub swap: bool
+    /// No longer waited for, whether it worked or not.
+    pub done: bool
+    /// Where it is mapped, or 0 without a picture.
+    map: u64
+    /// The row that is wanted, between the two that were read last, and which the upper of them is.
+    row: Vec<u32>
+    above: Vec<u32>
+    below: Vec<u32>
+    at: i32
+}
+
+pub fn Photo.none() -> Photo { Photo { frame: 0, buf: 0, show: 0, fd: -1, w: 0, h: 0, stride: 0, flip: false, swap: false, done: false, map: 0, row: [], above: [], below: [], at: -9 } }
+
+/// The picture has been taken, or it never will be: without one the cat gets a blank sheet.
+pub fn Photo.develop(mut p: Photo, good: bool) needs { Os } {
+    if good { p.map = map(p.fd, p.bytes(), false) }
+    if p.map != 0 { p.rows() }
+    if p.fd >= 0 { let _ = Os.close(p.fd) }
+    p.fd = -1
+    p.done = true
+}
+
+/// Makes it half as wide and half as high, and lets go of the large one.
+pub fn Photo.halve(mut p: Photo) needs { Os } {
+    let (w, h): (i32, i32) = (p.w / 2, p.h / 2)
+    let bytes: u64 = (w * h).to_u64() * 4
+    // MAP_PRIVATE | MAP_ANONYMOUS
+    let to: u64 = Os.mmap(0, bytes, 3, 0x22, -1, 0)
+    if p.map == 0 || w == 0 || h == 0 || to == std.u64.MAX { return }
+    let half: Vec<u32> = Vec.filled(w.to_u64(), 0)
+    for y in 0..h {
+        p.line(y * 2)
+        std.mem.swap(mut p.above, mut p.below)
+        p.line(y * 2 + 1)
+        quarter(p.above, p.below, mut half)
+        let _ = Os.copy_out(to + (y * w).to_u64() * 4, half, half.len() * 4)
+    }
+    let _ = Os.munmap(p.map, p.bytes())
+    p.map = to
+    p.w = w
+    p.h = h
+    p.stride = w * 4
+    p.flip = false
+    p.swap = false
+    p.rows()
+}
+
+pub fn Photo.burn(mut p: Photo) needs { Os } {
+    if p.fd >= 0 { let _ = Os.close(p.fd) }
+    if p.map != 0 { let _ = Os.munmap(p.map, p.bytes()) }
+    p = Photo.none()
+}
+
+priv fn Photo.rows(mut p: Photo) {
+    p.at = -9
+    p.row = Vec.filled(p.w.to_u64(), 0)
+    p.above = p.row.clone()
+    p.below = p.row.clone()
+}
+
+priv fn Photo.bytes(p: Photo) -> u64 { p.stride.to_u64() * p.h.to_u64() }
+
+/// Gets the row `v` of the way down, from 0 to 1.
+priv fn Photo.read(mut p: Photo, v: f32) needs { Os } {
+    let deep: f32 = fmin(fmax(v * p.h.to_f32() - 0.5, 0.0), (p.h - 1).to_f32())
+    let y: i32 = deep.to_i32()
+    if y != p.at {
+        if y == p.at + 1 { std.mem.swap(mut p.above, mut p.below) } else {
+            p.line(y)
+            std.mem.swap(mut p.above, mut p.below)
+        }
+        p.line(imin(y + 1, p.h - 1))
+        p.at = y
+    }
+    blend(p.above, p.below, mut p.row, ((deep - y.to_f32()) * 256.0).to_u32())
+}
+
+/// Reads the row `y` into `below`.
+priv fn Photo.line(mut p: Photo, y: i32) needs { Os } {
+    let _ = Os.copy_in(mut p.below, p.map + (if p.flip { p.h - 1 - y } else { y }).to_u64() * p.stride.to_u64(), p.w.to_u64() * 4)
+    if p.swap { for j in 0..p.below.len() { p.below[j] = (p.below[j] & 0xff00ff00) | ((p.below[j] >> 16) & 255) | ((p.below[j] & 255) << 16) } }
+}
+
+/// One meal: which window on a screen `high` pixels high, and where the cat is for it.
+@derive(Copy)
+pub struct Meal {
+    pub win: Rect
+    pub high: i32
+    pub x: f32
+    pub r: f32
+}
+
+/// How the cat and the window are at some moment.
+@derive(Copy)
+pub struct Pose {
+    /// The middle of its head, and how far its mouth is open.
+    y: f32
+    gape: f32
+    /// How far the window is bent, and how far it has gone in.
+    bend: f32
+    slide: f32
+    chew: f32
+}
+
+/// Whether the cat itself looks the same.
+priv fn Pose.same_cat(p: Pose, o: Pose) -> bool { p.y == o.y && p.gape == o.gape && p.chew == o.chew }
+
+priv fn smooth(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+priv fn Meal.pose(m: Meal, age: f32) -> Pose {
+    let up: f32 = rush(age, 0.0, 240.0) - drop(age, LEAVE, CAT_LIFE - LEAVE)
+    let chew: f32 = if age > GULP + 60.0 && age < LEAVE { ((age - GULP - 60.0) / 41.0).sin() } else { 0.0 }
+    Pose {
+        y: m.high.to_f32() - 1.14 * m.r + (1.0 - up) * 2.7 * m.r
+        gape: smooth(unit((age - 70.0) / 220.0)) * (1.0 - smooth(unit((age - GULP + 30.0) / 90.0))) + 0.1 * chew.abs()
+        bend: smooth(unit((age - BEND) / (SLIDE + 20.0 - BEND)))
+        slide: drop(age, SLIDE, GULP - SLIDE)
+        chew
+    }
+}
+
+/// Where the window goes over the cat's brow. It does not move: the cat is up before anything gets there.
+priv fn Meal.brow(m: Meal) -> f32 { m.high.to_f32() - 1.98 * m.r }
+/// How deep in its mouth the window ends.
+priv fn Meal.throat(m: Meal) -> f32 { m.high.to_f32() - 0.3 * m.r }
+/// The highest the bent window reaches.
+priv fn Meal.top(m: Meal) -> f32 { fmin(m.win.y.to_f32(), m.brow() - 120.0) }
+
+/// The first and the last row of the window.
+priv fn Meal.ends(m: Meal, p: Pose) -> (f32, f32) {
+    let (top, brow): (f32, f32) = (m.top(), m.brow())
+    let from: f32 = mixf(m.win.y.to_f32(), top, p.bend) + p.slide * (m.throat() - top)
+    (from, from + mixf(m.win.h.to_f32(), brow - top, p.bend))
+}
+
+/// Its left and right edge in row `y`.
+@inline(always)
+priv fn Meal.sides(m: Meal, p: Pose, y: f32) -> (f32, f32) {
+    let top: f32 = m.top()
+    let thin: f32 = smooth(unit((y - top) / (m.brow() - top))) * p.bend
+    let neck: f32 = m.r * 0.23
+    (mixf(m.win.x.to_f32(), m.x - neck, thin), mixf(m.win.right().to_f32(), m.x + neck, thin))
+}
+
+priv fn Meal.cat_box(m: Meal, p: Pose) -> Rect {
+    let top: f32 = p.y - 1.5 * m.r
+    frect(m.x - 1.55 * m.r, top, m.x + 1.55 * m.r, m.high.to_f32())
+}
+
+/// Where the cat's surface is. The cat itself stays in the left part of it: Hyprland squeezes a
+/// surface that reaches further right or down than the one it belongs to.
+pub fn Meal.den(m: Meal) -> Rect {
+    let far: f32 = (m.cloth().right() * m.zoom()).to_f32()
+    frect(m.x - 1.55 * m.r, m.high.to_f32() - 2.66 * m.r, fmax(m.x + 1.55 * m.r, far), m.high.to_f32())
+}
+
+/// The window does not move before this, and there is nothing left of it after `gone`.
+pub fn bends(age: f32) -> bool { age >= BEND }
+pub fn gone(age: f32) -> bool { age >= GULP }
+
+/// How many pixels of the screen one pixel of the bent window is wide and high.
+pub fn Meal.zoom(m: Meal) -> i32 { if m.win.w * m.win.h > 600_000 { 2 } else { 1 } }
+
+/// Everywhere the window gets to outside of the cat, in such pixels.
+pub fn Meal.cloth(m: Meal) -> Rect {
+    let neck: f32 = m.r * 0.23
+    let z: f32 = m.zoom().to_f32()
+    frect(
+        fmax(0.0, fmin(m.win.x.to_f32(), m.x - neck)) / z, fmax(0.0, fmin(m.win.y.to_f32(), m.top())) / z
+        fmax(m.win.right().to_f32(), m.x + neck) / z, fmin(m.high.to_f32(), fmax(m.win.bottom().to_f32(), m.brow() + 8.0)) / z)
+}
+
+/// The row where the cat is in front of it above, and it goes down over the cat's nose below.
+priv fn Meal.seam(m: Meal) -> i32 { m.brow().to_i32() }
+
+/// The part of the window in the rows from `a` to `b`.
+priv fn Meal.part(m: Meal, p: Pose, a: f32, b: f32) -> Rect {
+    let (from, till): (f32, f32) = m.ends(p)
+    let (y0, y1): (f32, f32) = (fmax(a, from), fmin(b, till))
+    if y1 <= y0 { return Rect.NONE }
+    // Its sides only go inwards, or only outwards.
+    let ((l0, r0), (l1, r1)): ((f32, f32), (f32, f32)) = (m.sides(p, y0), m.sides(p, y1))
+    frect(fmin(l0, l1), y0, fmax(r0, r1), y1)
+}
+
+/// The window is looked at in bands this high, so that what is painted stays close to its shape.
+priv const BAND: i32 = 96
+
+/// What was painted last, to know what has to be painted next.
+pub struct Trail {
+    bands: Vec<Rect>
+    window: Option<Pose>
+    cat: Option<Pose>
+}
+
+pub fn Trail.new() -> Trail { Trail { bands: [], window: .None, cat: .None } }
+
+/// Adds all that looks different on the cat's surface from what was painted last.
+pub fn Meal.cat_changes(m: Meal, age: f32, mut t: Trail, mut dirty: Vec<Rect>) {
+    let p: Pose = m.pose(age)
+    let box: Rect = m.cat_box(p)
+    match t.cat {
+        .Some(o) => {
+            if !p.same_cat(o) { dirty.push(box.join(m.cat_box(o))) } else if p.slide != o.slide {
+                dirty.push(m.part(p, m.brow(), m.throat()).join(m.part(o, m.brow(), m.throat())))
+            }
+        }
+        .None => dirty.push(box)
+    }
+    t.cat = .Some(p)
+}
+
+/// The same for the window, in pixels of its own surface. No two of them overlap.
+pub fn Meal.window_changes(m: Meal, age: f32, mut t: Trail, mut dirty: Vec<Rect>) {
+    let p: Pose = m.pose(age)
+    if t.window is .Some(o) && p.bend == o.bend && p.slide == o.slide { return }
+    t.window = .Some(p)
+    let (z, all): (i32, Rect) = (m.zoom(), m.cloth())
+    if t.bands.is_empty() { t.bands = Vec.filled(((m.high + BAND - 1) / BAND).to_u64(), Rect.NONE) }
+    let end: f32 = if p.slide > 0.0 { m.seam().to_f32() + 4.0 } else { m.high.to_f32() }
+    for k in 0..t.bands.len() {
+        let y: i32 = k.to_i32() * BAND
+        let (a, b): (f32, f32) = (y.to_f32(), fmin(end, (y + BAND).to_f32()))
+        let on: Rect = if b <= a { Rect.NONE } else { m.part(p, a, b) }
+        let now: Rect = if on.is_empty() { on } else {
+            let zf: f32 = z.to_f32()
+            frect(on.x.to_f32() / zf, on.y.to_f32() / zf, on.right().to_f32() / zf, on.bottom().to_f32() / zf).cut(all)
+        }
+        let d: Rect = now.join(t.bands[k]).cut(rect(all.x, y / z, all.w, BAND / z))
+        t.bands[k] = now
+        if d.is_empty() { continue }
+        let n: u64 = dirty.len()
+        if n > 0 && dirty[n - 1].bottom() == d.y && dirty[n - 1].x == d.x && dirty[n - 1].w == d.w { dirty[n - 1].h += d.h } else { dirty.push(d) }
+    }
+}
+
+/// Lays the part of the window that is in rows `from` to `till` into the tile. One pixel of it is
+/// `zoom` pixels of the screen wide and high.
+priv fn Canvas.sheet(mut c: Canvas, m: Meal, p: Pose, mut photo: Photo, from: i32, till: i32, zoom: i32) needs { Os } {
+    let z: f32 = zoom.to_f32()
+    let deep: f32 = m.high.to_f32() - 0.8 * m.r
+    let (first, last): (f32, f32) = m.ends(p)
+    for y in imax(c.at.y, from)..imin(c.at.bottom(), till) {
+        let fy: f32 = (y.to_f32() + 0.5) * z
+        if fy < first || fy >= last { continue }
+        let (l, r): (f32, f32) = m.sides(p, fy)
+        let (left, right): (f32, f32) = (l / z, r / z)
+        // The pixels that it covers, and those that it covers whole.
+        let (a, b): (i32, i32) = (imax(c.at.x, left.floor().to_i32()), imin(c.at.right(), right.ceil().to_i32()))
+        let (x0, x1): (i32, i32) = (imax(c.at.x, left.ceil().to_i32()), imin(c.at.right(), right.floor().to_i32()))
+        if b <= a { continue }
+        // It gets dark on the way down.
+        let dark: u32 = (unit((fy - deep) / (0.45 * m.r)) * p.bend * 210.0 + 40.0 * unit((fy - m.brow()) / m.r + 1.5) * p.slide.ceil()).to_u32()
+        let blank: bool = photo.map == 0
+        if !blank { photo.read((fy - first) / (last - first)) }
+        let scale: f32 = photo.w.to_f32() / (right - left) * 65536.0
+        if x1 > x0 {
+            let i: u64 = c.index(x0, y)
+            let to: [u32] = c.px.slice_mut(i, i + (x1 - x0).to_u64())
+            if blank { std.slice.fill(mut to, 0xff1c1a18) } else { stretch(photo.row, mut to, ((x0.to_f32() + 0.5 - left) * scale).to_u64(), scale.to_u64()) }
+            if dark != 0 { shade(mut to, dark) }
+        }
+        // Its sides are smooth: a pixel that it only covers in part shows what is behind it too.
+        for x in [x0 - 1, x1] {
+            if x < a || x >= b || (x >= x0 && x < x1) { continue }
+            let part: f32 = unit(x.to_f32() + 1.0 - left) + unit(right - x.to_f32()) - 1.0
+            let rgb: u32 = if blank { 0x1c1a18 } else { photo.row[if x < x0 { 0 } else { photo.row.len() - 1 }] & 0xffffff }
+            c.dot(x, y, mix(rgb, 0, dark), (part * 255.0).to_u32())
+        }
+    }
+}
+
+/// A side of a triangle. A point is `x` * dx + `y` * dy + off outside of it.
+@derive(Copy)
+priv struct Side {
+    dx: f32
+    dy: f32
+    off: f32
+}
+
+/// The sides of a triangle that goes clockwise.
+priv fn corner(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> [Side; 3] { [side(a, b), side(b, c), side(c, a)] }
+
+priv fn side(p: (f32, f32), q: (f32, f32)) -> Side {
+    let (ex, ey): (f32, f32) = (q.0 - p.0, q.1 - p.1)
+    let long: f32 = (ex * ex + ey * ey).sqrt()
+    Side { dx: ey / long, dy: -ex / long, off: (p.1 * ex - p.0 * ey) / long }
+}
+
+@inline(always)
+priv fn inside(x: f32, y: f32, t: [Side; 3]) -> bool {
+    for s in t { if x * s.dx + y * s.dy + s.off >= 0.0 { return false } }
+    true
+}
+
+/// How far (`x`, `y`) is outside an oval, roughly.
+@inline(always)
+priv fn oval(x: f32, y: f32, a: f32, b: f32) -> f32 { ((x * x / (a * a) + y * y / (b * b)).sqrt() - 1.0) * fmin(a, b) }
+
+/// The same for eight points of a row.
+@inline(always)
+priv fn ovals(x: simd<f32, 8>, y: f32, a: f32, b: f32) -> simd<f32, 8> {
+    let flat: simd<f32, 8> = std.simd.f32x8.splat(1.0 / (a * a))
+    (std.simd.f32x8.sqrt(x * x * flat + std.simd.f32x8.splat(y * y / (b * b))) - std.simd.f32x8.splat(1.0)) * std.simd.f32x8.splat(fmin(a, b))
+}
+
+/// The cat as it was painted last. While it waits with its mouth open it is not painted again.
+pub struct Coat {
+    cv: Canvas
+    pose: Option<Pose>
+}
+
+pub fn Coat.none() -> Coat { Coat { cv: Canvas { px: [], at: Rect.NONE }, pose: .None } }
+
+/// `look` is where the window is, from -1 to 1.
+priv fn Coat.wear(mut k: Coat, m: Meal, p: Pose, look: f32) {
+    if k.pose is .Some(o) && o.same_cat(p) { return }
+    k.pose = .Some(p)
+    let box: Rect = m.cat_box(p)
+    if box.is_empty() {
+        k.cv.at = Rect.NONE
+        return
+    }
+    box.w = (box.w + 7) / 8 * 8
+    let n: u64 = (box.w * imax(box.h, (2.7 * m.r).to_i32())).to_u64()
+    if k.cv.px.len() < n { k.cv.px = Vec.filled(n, 0) }
+    k.cv.aim(box)
+    k.cv.cat(m, p, look)
+}
+
+/// Lays the cat over what is in the tile.
+@overflow(wrap)
+priv fn Canvas.coat(mut c: Canvas, k: Coat) {
+    let box: Rect = k.cv.at.cut(c.at)
+    for y in box.y..box.bottom() {
+        let (i, j): (u64, u64) = (c.index(box.x, y), k.cv.index(box.x, y))
+        let from: [u32] = k.cv.px.view_of()[j..j + box.w.to_u64()]
+        let to: [u32] = c.px.slice_mut(i, i + box.w.to_u64())
+        for x in 0..from.len() {
+            let v: u32 = from[x]
+            if v >= 0xff000000 { to[x] = v } else if v != 0 {
+                let left: u32 = 256 - (v >> 24)
+                to[x] = v + ((((to[x] & 0xff00ff) * left) >> 8) & 0xff00ff) + ((((to[x] >> 8) & 0xff00ff) * left) & 0xff00ff00)
+            }
+        }
+    }
+}
+
+/// All that is on the fur: eyes, nose, mouth, the inside of the ears and the gaps between the toes.
+/// Lengths are in halves of its head, from the middle of it.
+priv struct Features {
+    gape: f32
+    floor: f32
+    mouth: f32
+    tall: f32
+    wide: f32
+    lids: f32
+    chews: bool
+    /// Where the window is, from -1 to 1.
+    look: f32
+    r: f32
+    within: [Side; 3]
+    nose: [Side; 3]
+}
+
+/// Whether anything but fur can be in the row `v`, `a` from the middle, give or take `by`.
+@inline(always)
+priv fn Features.has(f: Features, a: f32, v: f32, by: f32) -> bool {
+    let in: f32 = a - by
+    (v > f.floor - 0.14 && a + by > 0.6) || (v > 0.03 && v < f.mouth + f.tall + 0.1 && in < 0.6)
+        || (v > -0.7 && v < 0.55 && (a - 0.56).abs() - by < 0.235 * (1.0 + 0.1 / f.lids)) || (v < -0.5 && v > -1.25 && in < 0.85 && a + by > 0.3)
+}
+
+/// What colour the fur `skin` is at (`u`, `v`), which is on a paw or not.
+priv fn Features.on(f: Features, skin: u32, u: f32, v: f32, paw: bool) -> u32 {
+    let a: f32 = u.abs()
+    if paw {
+        let toe: f32 = ((a - 0.92) * 11.0).abs()
+        return if v > f.floor - 0.14 && (toe - 1.0).abs() < 0.22 { GREY } else { skin }
+    }
+    let c: u32 = if v < -0.5 && inside(a, v, f.within) { 0x3d1a16 } else { skin }
+    // Eyes that are brighter than they should be.
+    let ex: f32 = a - 0.56
+    let ey: f32 = v + 0.2 + 0.28 * ex - (if f.chews { 1.6 * ex * ex } else { 0.0 })
+    let eye: f32 = if ey.abs() > f.lids + 0.1 { 1.0 } else { oval(ex, ey, 0.235, f.lids) }
+    if eye < 0.1 {
+        let slit: f32 = oval((if u < 0.0 { -ex } else { ex }) - 0.055 * f.look, ey, 0.045 + 0.07 * f.gape, 0.17)
+        let shine: u32 = if f.chews { 0xe9d9a0 } else { mix(0xe9d9a0, 0x050505, (unit(0.5 - slit * f.r) * 255.0).to_u32()) }
+        c = mix(c, 0xa8823a, (unit(0.1 - eye) * 3.2 * 70.0).to_u32())
+        c = mix(c, shine, (unit(0.5 - eye * f.r) * 255.0).to_u32())
+    }
+    // The nose, and a mouth that is either a line or a hole with teeth.
+    if v > 0.04 && v < 0.18 && inside(u, v, f.nose) { c = 0x7a3a33 }
+    if f.gape < 0.12 {
+        let lip: f32 = (v - 0.27 - 0.1 * ((a - 0.15).abs() * -6.0 + 0.9)).abs()
+        return if (a < 0.3 && lip < 0.016) || (a < 0.012 && v > 0.15 && v < 0.27) { GREY } else { c }
+    }
+    let hole: f32 = oval(u, v - f.mouth, f.wide, f.tall)
+    if hole >= 0.0 { return if hole * f.r < 1.6 { GREY } else { c } }
+    let (upper, lower): (f32, f32) = (v - f.mouth + f.tall, f.mouth + f.tall - v)
+    if (a - 0.3).abs() < 0.062 * (1.0 - upper / 0.42) || (a - 0.2).abs() < 0.045 * (1.0 - lower / 0.24) { return WHITE }
+    // The tongue lies at the bottom of it.
+    if oval(u, v - f.mouth - f.tall * 0.75, f.wide * 0.66, f.tall * 0.5) < 0.0 { DRIED } else { THROAT }
+}
+
+@inline(always)
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+/// `x` in 255ths, from 0 to 1.
+@inline(always)
+priv fn part8(x: simd<f32, 8>) -> simd<u32, 8> { std.simd.f32x8.to_u32(std.simd.f32x8.clamp(x, 0.0, 1.0) * all8(255.0)) }
+
+/// The cat itself, over all of the canvas, which has nothing in it and is a multiple of eight wide.
+@overflow(wrap)
+priv fn Canvas.cat(mut c: Canvas, m: Meal, p: Pose, look: f32) {
+    let px: f32 = 1.0 / m.r
+    let jaw: f32 = 0.34 + 0.24 * p.gape
+    let f: Features = Features {
+        gape: p.gape, floor: (m.high.to_f32() - p.y) * px, mouth: 0.3 + 0.27 * p.gape, tall: 0.42 * p.gape, wide: 0.2 + 0.25 * p.gape
+        lids: if p.chew != 0.0 { 0.035 } else { 0.2 }, chews: p.chew != 0.0, look, r: m.r
+        within: corner((0.36, -0.72), (0.74, -1.2), (0.82, -0.55)), nose: corner((-0.1, 0.06), (0.1, 0.06), (0.0, 0.17))
+    }
+    let ear: [Side; 3] = corner((0.16, -0.66), (0.78, -1.4), (0.95, -0.28))
+    let ramp: simd<f32, 8> = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    for y in c.at.y..c.at.bottom() {
+        let v: f32 = (y.to_f32() + 0.5 - p.y) * px
+        for n in 0..c.at.w / 8 {
+            let x: i32 = c.at.x + n * 8
+            // Eight pixels at once: how far they are outside of it all, and outside of the paws on
+            // the edge of the screen.
+            let u: simd<f32, 8> = (all8(x.to_f32() - m.x) + ramp) * all8(px)
+            let a: simd<f32, 8> = std.simd.f32x8.abs(u)
+            let d: simd<f32, 8> = std.simd.f32x8.min(ovals(u, v, 1.0 + 0.05 * p.chew, 0.82), ovals(u, v - jaw, 0.64, 0.46 + 0.24 * p.gape))
+            d = std.simd.f32x8.min(d, ovals(u, v - 1.75, 1.05, 1.0))
+            if v < -0.2 {
+                let out: simd<f32, 8> = all8(-1.0e9)
+                for e in ear { out = std.simd.f32x8.max(out, a * all8(e.dx) + all8(v * e.dy + e.off)) }
+                d = std.simd.f32x8.min(d, out)
+            }
+            let paw: simd<f32, 8> = ovals(a - all8(0.92), v - f.floor + 0.1, 0.27, 0.2)
+            let near: simd<f32, 8> = std.simd.f32x8.min(d, paw)
+            if std.simd.f32x8.reduce_min(near) > 0.06 { continue }
+            // Fur: the rim is ragged, and grey so that it shows on a dark screen too. This is `hash01`.
+            let h: simd<u32, 8> = std.simd.f32x8.to_u32((u * all8(1.7) + all8(v)) * all8(17.0) + all8(200.0)) * all8u(374761393)
+                + std.simd.f32x8.to_u32((u - all8(v * 1.7)) * all8(9.0) + all8(200.0)) * all8u(668265263) + all8u(71 * 2246822519)
+            h = (h ^ (h >> all8u(13))) * all8u(1274126177)
+            let tuft: simd<f32, 8> = std.simd.u32x8.to_f32((h ^ (h >> all8u(16))) & all8u(0xffff)) * all8(1.0 / 65535.0)
+            near = (near + all8(0.05) - all8(0.07) * tuft) * all8(m.r)
+            let skin: simd<u32, 8> = mix8(all8u(GREY), mix8(all8u(FUR), all8u(0x1d1b19), part8(tuft)), part8((all8(-0.6) - near) * all8(1.0 / 1.8)))
+            let (mid, by): (f32, f32) = ((x.to_f32() + 4.0 - m.x) * px, 4.0 * px)
+            if f.has(mid.abs(), v, by) {
+                let (own, limbs): ([u32; 8], u32) = (std.simd.u32x8.to_array(skin), std.simd.boolx8.bitmask(paw < d))
+                for k in 0..8u64 { own[k] = f.on(own[k], mid + (k.to_f32() - 3.5) * px, v, (limbs >> k.to_u32()) & 1 != 0) }
+                skin = std.simd.u32x8.from_array(own)
+            }
+            // There is nothing under it yet, so this is all that `over` comes to.
+            let cover: simd<u32, 8> = part8(all8(0.5) - near)
+            cover = cover + (cover >> all8u(7))
+            let rb: simd<u32, 8> = (((skin & all8u(0xff00ff)) * cover) >> all8u(8)) & all8u(0xff00ff)
+            let ag: simd<u32, 8> = ((((skin >> all8u(8)) & all8u(0xff)) | all8u(0xff0000)) * cover) & all8u(0xff00ff00)
+            let i: u64 = c.index(x, y)
+            std.simd.u32x8.store_slice(rb | ag, mut c.px, i)
+        }
+    }
+}
+
+priv fn Canvas.whiskers(mut c: Canvas, m: Meal, p: Pose) {
+    for side in [-1.0f32, 1.0f32] { for n in 0..3i32 {
+        let k: f32 = n.to_f32() - 1.0
+        let (x, y): (f32, f32) = (m.x + side * 0.42 * m.r, p.y + (0.24 + 0.07 * k) * m.r)
+        c.cut(x, y, x + side * 0.98 * m.r, y + (0.2 * k - 0.06 - 0.12 * p.gape) * m.r, 1.9, 0.7, BONE, 0.75)
+    } }
+}
+
+/// The window on its way, as far as it is on its own surface.
+pub fn Canvas.window(mut c: Canvas, m: Meal, age: f32, mut photo: Photo, zoom: i32) needs { Os } {
+    let p: Pose = m.pose(age)
+    c.sheet(m, p, mut photo, 0, if p.slide > 0.0 { (m.seam() + 3) / zoom + 1 } else { m.high }, zoom)
+}
+
+/// The cat, and what is in its mouth.
+pub fn Canvas.eater(mut c: Canvas, m: Meal, age: f32, mut photo: Photo, mut coat: Coat) needs { Os } {
+    if age >= CAT_LIFE { return }
+    let p: Pose = m.pose(age)
+    if c.at.bottom().to_f32() <= p.y - 1.5 * m.r { return }
+    coat.wear(m, p, unit((m.win.x.to_f32() + m.win.w.to_f32() * 0.5 - m.x) / (6.0 * m.r) + 0.5) * 2.0 - 1.0)
+    c.coat(coat)
+    if p.slide > 0.0 { c.sheet(m, p, mut photo, m.seam(), m.throat().to_i32(), 1) }
+    c.whiskers(m, p)
+}
+
+/// All of it on one surface, `age` milliseconds after the window closed.
+pub fn Canvas.meal(mut c: Canvas, m: Meal, age: f32, mut photo: Photo, mut coat: Coat) needs { Os } {
+    if age >= CAT_LIFE { return }
+    c.window(m, age, mut photo, 1)
+    c.eater(m, age, mut photo, mut coat)
+}
+
+/// How many pixels there are at `age` and a sum over them, painted `rows` at a time.
+priv fn meal_sum(m: Meal, age: f32, rows: i32) -> (u64, u64) needs { Os } {
+    let (c, photo, coat): (Canvas, Photo, Coat) = (Canvas.new(), Photo.none(), Coat.none())
+    let (n, sum): (u64, u64) = (0, 0)
+    let y: i32 = 0
+    while y < m.high {
+        c.aim(rect(0, y, 400, imin(rows, m.high - y)))
+        c.meal(m, age, mut photo, mut coat)
+        for i in 0..(400 * imin(rows, m.high - y)).to_u64() { if c.px[i] != 0 {
+            n += 1
+            sum = (sum * 31 + c.px[i].to_u64()) % 1_000_000_007
+        } }
+        y += rows
+    }
+    (n, sum)
+}
+
+test "a window is whole at first, all of it goes in, and no tile shows" {
+    let m: Meal = Meal { win: rect(20, 30, 300, 200), high: 500, x: 250.0, r: 60.0 }
+    provide { Os } {
+        assert meal_sum(m, 0.0, 20).0 == 300 * 200
+        assert meal_sum(m, CAT_LIFE, 20).0 == 0
+        for age in [60.0f32, 300.0, 600.0, 900.0] { assert meal_sum(m, age, 20) == meal_sum(m, age, 7) }
+    }
+}
+
+/// Goes through all ages and asks whether every pixel that changes was told of.
+priv fn all_told(m: Meal, area: Rect, z: i32, cat: bool) -> bool needs { Os } {
+    let (c, photo, coat, trail): (Canvas, Photo, Coat, Trail) = (Canvas.new(), Photo.none(), Coat.none(), Trail.new())
+    let was: Vec<u32> = Vec.filled((area.w * area.h).to_u64(), 0)
+    for age in [0.0f32, 7.0, 150.0, 157.0, 300.0, 420.0, 600.0, 607.0, 780.0, 800.0, 850.0, 900.0, 1250.0, 1339.0, CAT_LIFE] {
+        let dirty: Vec<Rect> = []
+        if cat { m.cat_changes(age, mut trail, mut dirty) } else { m.window_changes(age, mut trail, mut dirty) }
+        for a in 0..dirty.len() { for b in 0..a { if dirty[a].meets(dirty[b]) { return false } } }
+        // A row that reaches past the area on both sides, to see what would be cut off.
+        for y in -2..area.h + 2 {
+            let row: Rect = rect(area.x - 8, area.y + y, area.w + 16, 1)
+            c.aim(row)
+            if cat { c.eater(m, age, mut photo, mut coat) } else { c.window(m, age, mut photo, z) }
+            for x in 0..row.w {
+                let now: u32 = c.px[x.to_u64()]
+                if !area.has(row.x + x, row.y) {
+                    // Below the screen nobody looks.
+                    if now != 0 && row.y * z < m.high { return false }
+                    continue
+                }
+                let i: u64 = (y * area.w + x - 8).to_u64()
+                if now == was[i] { continue }
+                was[i] = now
+                let told: bool = false
+                for d in dirty { told = told || d.has(row.x + x, row.y) }
+                if !told { return false }
+            }
+        }
+    }
+    for v in was { if v != 0 { return false } }
+    true
+}
+
+test "both surfaces are large enough, and whatever changes on them is painted again" {
+    provide { Os } {
+        for m in [Meal { win: rect(20, 300, 300, 190), high: 500, x: 280.0, r: 60.0 }, Meal { win: rect(21, 33, 901, 707), high: 771, x: 610.0, r: 74.0 }, Meal { win: rect(0, 0, 640, 300), high: 770, x: 120.0, r: 74.0 }] {
+            assert all_told(m, m.den(), 1, true)
+            assert all_told(m, m.cloth(), m.zoom(), false)
+            assert m.cloth().right() * m.zoom() <= m.den().right() && m.cloth().bottom() * m.zoom() <= m.den().bottom() + 1
+        }
+    }
+}
+
+test "a row is stretched without reading past its end" {
+    let from: Vec<u32> = Vec.filled(300, 0x102030)
+    for n in [1u64, 7, 8, 9, 40, 299, 300, 301, 1900] {
+        let to: Vec<u32> = Vec.filled(n, 0)
+        stretch(from, mut to, 300 * 32768 / n, 300 * 65536 / n)
+        for v in to { assert v == 0xff102030 }
+        shade(mut to, 128)
+        for v in to { assert v == 0xff081018 }
+    }
+}

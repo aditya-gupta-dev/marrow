@@ -1,0 +1,145 @@
+/// The handful of kernel calls marrow makes directly. Descriptors are plain `i32`s here because
+/// they live as long as the process, or are closed by the surface that owns them.
+namespace marrow
+
+@repr(C)
+@derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+@repr(C)
+@derive(Copy)
+pub struct IoVec {
+    pub base: u64
+    pub len: u64
+}
+
+/// `struct msghdr` on 64-bit Linux.
+@repr(C)
+@derive(Copy)
+pub struct MsgHdr {
+    pub name: u64
+    pub name_len: u32
+    pub pad0: u32
+    pub iov: u64
+    pub iov_len: u64
+    pub control: u64
+    pub control_len: u64
+    pub flags: i32
+    pub pad1: i32
+}
+
+/// `struct sockaddr_un`.
+@repr(C)
+pub struct SunAddr {
+    pub family: u16
+    pub path: [u8; 108]
+}
+
+/// `struct sockaddr_nl`.
+@repr(C)
+@derive(Copy)
+pub struct NlAddr {
+    pub family: u16
+    pub pad: u16
+    pub pid: u32
+    pub groups: u32
+}
+
+pub const AF_UNIX: i32 = 1
+pub const AF_NETLINK: i32 = 16
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_DGRAM: i32 = 2
+pub const SOCK_NONBLOCK: i32 = 0o4000
+pub const SOCK_CLOEXEC: i32 = 0o2000000
+pub const MSG_DONTWAIT: i32 = 0x40
+pub const MSG_NOSIGNAL: i32 = 0x4000
+pub const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+pub const POLLIN: i16 = 1
+pub const POLLERR_HUP: i16 = 0x18
+pub const EAGAIN: i32 = 11
+pub const EINTR: i32 = 4
+
+pub extern service Os {
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, addr: SunAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn bind(fd: i32, addr: SunAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn bind_nl(fd: i32, addr: NlAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn pread(fd: i32, mut buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn fallocate(fd: i32, mode: i32, off: i64, len: i64) -> i32 fails { std.os.Errno } = "fallocate"
+    /// Pixels straight to the shared file, so that what only changes now and then is never mapped.
+    fn write_px(fd: i32, @ptr px: [u32], bytes: u64, off: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    /// What moves with every frame of the screen is mapped while it lasts. Nothing but these two
+    /// copies goes there, each to or from a part that was worked out from the size of the mapping.
+    fn mmap(at: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: i64) -> u64 = "mmap"
+    fn munmap(at: u64, bytes: u64) -> i32 = "munmap"
+    fn copy_out(to: u64, @ptr px: [u32], bytes: u64) -> u64 = "memcpy"
+    fn copy_in(@ptr mut px: [u32], from: u64, bytes: u64) -> u64 = "memcpy"
+    /// `memset(p, 0, 0)` changes nothing and answers `p`: the address the kernel needs in an iovec.
+    fn addr_u8(@ptr buf: [u8], zero: i32, n: u64) -> u64 = "memset"
+    fn addr_iov(@ptr buf: [IoVec], zero: i32, n: u64) -> u64 = "memset"
+    // Paths cross as bytes that already end in NUL.
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn getuid() -> u32 = "getuid"
+    /// Hands freed heap back to the system after a panel closes.
+    fn malloc_trim(pad: u64) -> i32 = "malloc_trim"
+    /// Keeps what is in memory there.
+    fn mlockall(flags: i32) -> i32 fails { std.os.Errno } = "mlockall"
+}
+
+/// Maps `bytes` of a shared file, all of it at once. 0 if that cannot be done.
+pub fn map(fd: i32, bytes: u64, write: bool) -> u64 needs { Os } {
+    // MAP_SHARED, and MAP_POPULATE for what is only read.
+    let at: u64 = Os.mmap(0, bytes, if write { 3 } else { 1 }, if write { 1 } else { 0x8001 }, fd, 0)
+    if at == std.u64.MAX { 0 } else { at }
+}
+
+/// A connected stream socket at `path`.
+pub fn dial(path: str) -> i32 needs { Os } fails { std.os.Errno } {
+    let fd: i32 = Os.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)?
+    let _ = Os.connect(fd, sun(path), 110) catch {
+        e => {
+            let _ = Os.close(fd)
+            fail e
+        }
+    }
+    fd
+}
+
+pub fn sun(path: str) -> SunAddr {
+    let a: SunAddr = SunAddr { family: 1, path: [0; 108] }
+    let n: u64 = if path.len() > 107 { 107 } else { path.len() }
+    for i in 0..n { a.path[i] = path.byte(i) }
+    a
+}
+
+/// Writes all of `buf`, waiting when the peer is slow.
+pub fn send_all(fd: i32, buf: [u8]) needs { Os } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < buf.len() {
+        match try Os.send(fd, buf[at..], MSG_NOSIGNAL) {
+            .Ok(n) => { at += n.to_u64() }
+            .Err(e) => if e.code == EAGAIN {
+                let p: [PollFd; 1] = [PollFd { fd, events: 4, revents: 0 }]
+                let _ = Os.poll(mut p, 1000) ?? 0
+            } else if e.code != EINTR { fail e }
+        }
+    }
+}

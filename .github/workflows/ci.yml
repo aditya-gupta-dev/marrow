@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD_VERSION: 0.0.30
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: make check
+      - run: make test
+      - run: make BLOOD_CPU=generic
+      - run: out/marrow --version
+
+  sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Go
+        run: |
+          test -z "$(gofmt -l sdk/go tests/components/go)"
+          cd sdk/go && go vet ./... && go build ./...
+          cd ../../tests/components/go && go vet .
+      - name: Rust
+        run: |
+          cargo test --locked --manifest-path sdk/rust/Cargo.toml
+          cargo build --locked --examples --manifest-path sdk/rust/Cargo.toml
+          cargo build --locked --manifest-path tests/components/rust/Cargo.toml
+      - name: Python
+        run: |
+          python3 -m compileall -q sdk/python tests/components tests/lib tools
+          pip wheel --no-deps -w /tmp/wheel ./sdk/python
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck switch.sh tools/fonts.sh tests/run tests/lib/sandbox.sh tests/lib/outer.sh tests/lib/inner.sh

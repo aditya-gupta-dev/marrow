@@ -1,0 +1,47 @@
+#!/bin/bash
+# tests/run              every suite
+# tests/run bar wifi     only these
+# tests/run --list       what there is
+# Output and pictures end up in tests/out/SUITE. Nothing here touches the desktop it is run from.
+# JOBS=N          suites at a time, 3 by default: more than the machine can carry makes them fail
+# MARROW=FILE     the program to test, out/marrow by default
+# PREFIX=DIR      where cage is installed, if not in /usr
+# GPU=/dev/dri/renderD128
+export TESTS ROOT LIB WORK BUILT MARROW GPU PREFIX
+TESTS=$(dirname "$(readlink -f "$0")"); ROOT=$(dirname "$TESTS"); LIB=$TESTS/lib; WORK=$TESTS/out; BUILT=$WORK/built
+MARROW=$(readlink -f "${MARROW:-$ROOT/out/marrow}"); GPU=${GPU:-/dev/dri/renderD128}; PREFIX=${PREFIX:-}
+die() { echo "tests: $*" >&2; exit 2; }
+about() { sed -n '1s/^# //p' "$TESTS/suites/$1.sh"; }
+all() { for f in "$TESTS"/suites/*.sh; do basename "$f" .sh; done | grep -vxE 'demo.*|pictures'; }
+
+if [ "${1:-}" = --list ]; then for n in $(all) pictures demo demo-closing; do printf '%-22s %s\n' "$n" "$(about "$n")"; done; exit; fi
+[ -x "$MARROW" ] || die "there is no $MARROW; run make first"
+[ -x "$PREFIX/usr/bin/cage" ] || die "cage is missing; install it, or set PREFIX"
+[ -r "$GPU" ] || die "there is no $GPU; set GPU to a render node"
+for c in bwrap Hyprland hyprctl kitty grim jq python3 pactl notify-send gdbus; do command -v $c >/dev/null || die "$c is missing; see tests/README.md"; done
+python3 -c 'import dbus, gi' 2>/dev/null || die "python-dbus and python-gobject are missing"
+
+suites=("$@"); [ $# -gt 0 ] || mapfile -t suites < <(all)
+for n in "${suites[@]}"; do [ -f "$TESTS/suites/$n.sh" ] || die "no suite is called $n; see tests/run --list"; done
+mkdir -p "$BUILT"
+cc -shared -fPIC -O1 -o "$BUILT/shim.so" "$LIB/shim.c" -ldl || die "could not build the shim"
+case " ${suites[*]} " in *-go\ *)
+    (cd "$TESTS/components/go" && go build -o "$BUILT/probe-go" . && cd "$ROOT/sdk/go" && go build -o "$BUILT/music-go" ./examples/music) || die "the Go parts did not build" ;;
+esac
+case " ${suites[*]} " in *-rust\ *)
+    export CARGO_TARGET_DIR=$BUILT/cargo
+    { cargo build -q --release --manifest-path "$TESTS/components/rust/Cargo.toml" && cargo build -q --release --example music --manifest-path "$ROOT/sdk/rust/Cargo.toml"; } || die "the Rust parts did not build"
+    cp "$CARGO_TARGET_DIR/release/probe" "$BUILT/probe-rust"; cp "$CARGO_TARGET_DIR/release/examples/music" "$BUILT/music-rust" ;;
+esac
+
+printf '%s\n' "${suites[@]}" | xargs -P "${JOBS:-3}" -I{} sh -c 'mkdir -p "$WORK/{}"; "$LIB/sandbox.sh" "$TESTS/suites/{}.sh" > "$WORK/{}/log" 2>&1'
+passed=0; failed=0
+for n in "${suites[@]}"; do
+    p=$(grep -c ^PASS "$WORK/$n/log"); f=$(grep -c ^FAIL "$WORK/$n/log")
+    # A suite that broke off says so by not ending the way it should.
+    grep -qx 'exit=0' "$WORK/$n/log" || { f=$((f + 1)); echo "FAIL $n was cut short; see tests/out/$n/log"; }
+    passed=$((passed + p)); failed=$((failed + f))
+    printf '%-22s %3d passed%s\n' "$n" "$p" "$([ "$f" = 0 ] || echo ", $f failed")"; grep ^FAIL "$WORK/$n/log"
+done
+echo "$passed passed, $failed failed"
+[ "$failed" = 0 ]

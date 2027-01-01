@@ -1,0 +1,318 @@
+/// The look: a worn tape of something with its mouth open. The ground is crushed black with scan
+/// lines, everything at rest is grey bone, and one flat red is only ever what is live.
+namespace marrow
+
+pub const VOID: u32 = 0x080808
+pub const ASH: u32 = 0x2f2e2b
+pub const GREY: u32 = 0x8d8a81
+pub const BONE: u32 = 0xd8d4c6
+pub const WHITE: u32 = 0xf7f4ea
+pub const RED: u32 = 0xd8372a
+pub const DRIED: u32 = 0x6d1b13
+/// The two colours a worn tape smears light text into.
+priv const SMEAR_WARM: u32 = 0x7c1e16
+priv const SMEAR_COLD: u32 = 0x1f4f57
+
+@inline(always)
+@overflow(wrap)
+pub fn hash2(x: i32, y: i32, seed: u32) -> u32 {
+    let h: u32 = x.to_u32() * 374761393 + y.to_u32() * 668265263 + seed * 2246822519
+    let g: u32 = (h ^ (h >> 13)) * 1274126177
+    g ^ (g >> 16)
+}
+
+@inline(always)
+pub fn hash01(x: i32, y: i32, seed: u32) -> f32 { (hash2(x, y, seed) & 0xffff).to_f32() / 65535.0 }
+
+/// Blank tape: scan lines, a little snow and now and then a scratch. It follows from the position
+/// alone, so any part can be painted again without keeping a picture of it.
+pub fn Canvas.tape(mut c: Canvas, r: Rect, seed: u32 = 7) {
+    let k: Rect = r.cut(c.at)
+    for y in k.y..k.bottom() {
+        let base: u32 = if y % 3 == 0 { 0xff0e0e0d } else { 0xff080808 }
+        let odd: u32 = hash2(y, 0, seed)
+        // One row in forty has lost some of its picture.
+        let from: i32 = if odd % 40 == 0 { (hash2(y, 1, seed) % 1900).to_i32() } else { 1 << 20 }
+        let till: i32 = from + 20 + (hash2(y, 2, seed) % 120).to_i32()
+        let i: u64 = c.index(k.x, y)
+        for j in 0..k.w {
+            let h: u32 = hash2(k.x + j, y, seed)
+            let x: i32 = k.x + j
+            let snow: u32 = if h & 7 == 0 { 0x050505 } else if h & 0x3f0 == 0 { 0x0f0f0e } else { 0 }
+            let line: u32 = if x >= from && x < till { 0x0b0b0a } else { 0 }
+            c.px[i + j.to_u64()] = base + snow + line
+        }
+    }
+}
+
+priv const PITCH: i32 = 7
+
+/// Smooth noise along one line, for outlines that wander.
+pub fn wander(x: i32, step: i32, seed: u32) -> f32 {
+    let a: i32 = x / step
+    let t: f32 = (x - a * step).to_f32() / step.to_f32()
+    mixf(hash01(a, 11, seed), hash01(a + 1, 11, seed), t * t * (3.0 - 2.0 * t))
+}
+
+/// A row of teeth growing from `edge`: down when `way` is 1, up when it is -1. `shift` is where the
+/// surface starts on the screen, so two jaws next to each other share their teeth. They are thin,
+/// too many, and come out of a gum with a torn edge.
+pub fn Canvas.teeth(mut c: Canvas, r: Rect, edge: i32, way: i32, shift: i32, seed: u32, tall: f32) {
+    let reach: i32 = tall.to_i32() + 3
+    let band: Rect = (if way > 0 { rect(r.x, edge, r.w, reach) } else { rect(r.x, edge - reach, r.w, reach) }).cut(r).cut(c.at)
+    for x in band.x..band.right() {
+        let gx: i32 = x + shift
+        // Here and there the jaw has longer teeth, and the gum hangs lower.
+        let grown: f32 = 0.5 + 0.5 * wander(gx, 83, seed)
+        let gum: f32 = 0.6 + 3.4 * wander(gx, 5, seed + 1) * wander(gx, 41, seed + 2)
+        for y in band.y..band.bottom() {
+            let deep: f32 = (if way > 0 { y - edge } else { edge - 1 - y }).to_f32() + 0.5
+            for cell in gx / PITCH - 1..=gx / PITCH + 1 {
+                let h: u32 = hash2(cell, 3, seed)
+                if h % 17 == 0 { continue }
+                let len: f32 = tall * (0.34 + 0.66 * ((h >> 4) & 255).to_f32() / 255.0) * grown
+                let t: f32 = deep / len
+                if t > 1.2 { continue }
+                let wide: f32 = 1.5 + ((h >> 12) & 15).to_f32() * 0.11
+                let mid: f32 = PITCH.to_f32() * 0.5 + (((h >> 16) & 15).to_f32() - 7.5) * 0.26
+                let lean: f32 = (((h >> 20) & 15).to_f32() - 7.5) * 0.22
+                let dx: f32 = (gx - cell * PITCH).to_f32() + 0.5 - mid - lean * t * t
+                let half: f32 = wide * fmax(1.0 - t, 0.0).sqrt() + 0.1
+                let a: f32 = unit(half - dx.abs() + 0.5) * unit(len - deep + 0.7)
+                if a <= 0.01 { continue }
+                // Stained at the root, in shadow down one side.
+                let tone: u32 = mix(0x57524a, WHITE, (unit(0.25 + t * 1.3 - unit(dx * 0.5 + 0.1) * 0.75) * 255.0).to_u32())
+                c.dot(x, y, tone, (a * 255.0).to_u32())
+            }
+            let g: f32 = unit(gum - deep + 0.5)
+            if g > 0.0 { c.dot(x, y, 0x060606, (g * 255.0).to_u32()) }
+        }
+    }
+}
+
+/// One string of drool below the bar.
+@derive(Copy, Eq)
+pub struct Drip {
+    pub x: f32
+    pub r: f32
+    pub len: f32
+    /// Turns from clear to red as what it stands for gets busy.
+    pub hot: f32
+}
+
+pub fn Canvas.drool(mut c: Canvas, edge: i32, d: Drip) {
+    let box: Rect = frect(d.x - 4.0, edge.to_f32(), d.x + 4.0, edge.to_f32() + d.len + 3.0).cut(c.at)
+    let ink: u32 = mix(BONE, RED, (unit(d.hot) * 255.0).to_u32())
+    for y in box.y..box.bottom() {
+        let fy: f32 = (y - edge).to_f32() + 0.5
+        let t: f32 = unit(fy / fmax(d.len, 1.0))
+        for x in box.x..box.right() {
+            let dx: f32 = x.to_f32() + 0.5 - d.x
+            // A thread that thins on its way down, with a bead where it ends.
+            let thread: f32 = if fy > d.len { 9.0 } else { dx.abs() - (0.72 - 0.42 * t) * d.r }
+            let by: f32 = (fy - d.len) * 0.8
+            let bead: f32 = (dx * dx + by * by).sqrt() - d.r
+            let near: f32 = fmin(thread, bead)
+            // A dark edge keeps it visible over a white window.
+            let dark: f32 = unit(1.4 - near) * 0.35
+            if dark > 0.01 { c.dot(x, y, 0x000000, (dark * 255.0).to_u32()) }
+            let a: f32 = unit(0.5 - near)
+            if a > 0.01 { c.dot(x, y, ink, (a * 255.0).to_u32()) }
+        }
+    }
+}
+
+/// An eye: shut it is a scratch, open it is a hole in bone with one point of light in it. `skin` is
+/// what surrounds the hole; `pupil` 0 leaves it dark.
+pub fn Canvas.eye(mut c: Canvas, cx: f32, cy: f32, size: f32, open: f32, skin: u32, pupil: u32, lx: f32 = 0.0, ly: f32 = 0.0) {
+    let o: f32 = unit(open)
+    let rx: f32 = size
+    let ry: f32 = fmax(0.7, size * 0.86 * o)
+    let box: Rect = frect(cx - rx - 1.0, cy - ry - 1.0, cx + rx + 1.0, cy + ry + 1.0).cut(c.at)
+    for y in box.y..box.bottom() {
+        for x in box.x..box.right() {
+            let dx: f32 = x.to_f32() + 0.5 - cx
+            let dy: f32 = y.to_f32() + 0.5 - cy
+            let q: f32 = (dx * dx / (rx * rx) + dy * dy / (ry * ry)).sqrt()
+            let d: f32 = (q - 1.0) * fmin(rx, ry)
+            let a: f32 = unit(0.5 - d)
+            if a <= 0.01 { continue }
+            let scratch: u32 = (hash2(x, y / 3, 51) & 31)
+            c.dot(x, y, mix(skin, 0x000000, scratch + (unit(dy / ry * 0.5 + 0.3) * 60.0).to_u32()), (a * 255.0).to_u32())
+            if o < 0.25 { continue }
+            let hole: f32 = size * 0.64
+            let hy: f32 = fmin(hole, ry * 0.86)
+            let hq: f32 = (dx * dx / (hole * hole) + dy * dy / (hy * hy)).sqrt()
+            let ha: f32 = unit(0.5 - (hq - 1.0) * hy)
+            if ha > 0.01 { c.dot(x, y, 0x030303, (ha * 255.0).to_u32()) }
+            if pupil != 0 {
+                let px: f32 = dx - lx * size * 0.25
+                let py: f32 = dy - ly * size * 0.25
+                let pa: f32 = unit(size * 0.17 + 0.4 - (px * px + py * py).sqrt()) * o
+                if pa > 0.01 { c.dot(x, y, pupil, (pa * 255.0).to_u32()) }
+            }
+        }
+    }
+}
+
+/// Smooth noise over the plane, for skin and smoke.
+priv fn cloud(x: f32, y: f32, seed: u32) -> f32 {
+    let (fx, fy): (f32, f32) = (x.floor(), y.floor())
+    let (ix, iy): (i32, i32) = (fx.to_i32(), fy.to_i32())
+    let (tx, ty): (f32, f32) = (x - fx, y - fy)
+    let (sx, sy): (f32, f32) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty))
+    mixf(mixf(hash01(ix, iy, seed), hash01(ix + 1, iy, seed), sx), mixf(hash01(ix, iy + 1, seed), hash01(ix + 1, iy + 1, seed), sx), sy)
+}
+
+/// What looks back when there is nothing to show: a pale face that comes out of the dark as far as
+/// the light reaches, with a jaw that goes on for too long. `lx` and `ly` are where it looks.
+pub fn Canvas.face(mut c: Canvas, cx: f32, top: f32, tall: f32, lx: f32, ly: f32) {
+    let box: Rect = frect(cx - tall * 0.34, top, cx + tall * 0.34, top + tall).cut(c.at)
+    for y in box.y..box.bottom() {
+        for x in box.x..box.right() {
+            // Nothing about it is quite straight.
+            let v: f32 = (y.to_f32() + 0.5 - top) / tall
+            let u: f32 = (x.to_f32() + 0.5 - cx) / tall + 0.016 * (v * 7.0).sin() - 0.03 * (v - 0.25)
+            let skin: f32 = cloud(u * 26.0, v * 9.0, 61)
+            let crease: f32 = cloud(u * 95.0 + skin * 3.0, v * 15.0, 62)
+            let fray: f32 = (crease - 0.5) * 0.022
+            let skull: f32 = ((u * u / 0.0335 + (v - 0.2) * (v - 0.2) / 0.036).sqrt() - 1.0) * 0.18
+            let low: f32 = unit((v - 0.3) / 0.66)
+            let jaw_w: f32 = 0.148 - 0.07 * low + 0.012 * (low * 9.0).sin()
+            let end: f32 = 0.975 - 3.4 * u * u
+            let d: f32 = fmin(skull, fmax(u.abs() - jaw_w, fmax(0.2 - v, v - end))) + fray
+            // The light comes from one side and does not get all the way round.
+            let round: f32 = unit(1.0 - (u + 0.035) * (u + 0.035) * 42.0)
+            let body: f32 = unit(-d * 17.0 + 0.1)
+            let lit: f32 = body * (0.2 + 0.8 * round) * (0.5 + 0.62 * skin) * (0.72 + 0.4 * crease) * (1.0 - 0.34 * low)
+            let shade: f32 = 1.0
+            for side in [-1.0f32, 1.0f32] {
+                let ex: f32 = u - side * 0.078 - 0.006
+                let ey: f32 = v - 0.225 - side * 0.007
+                let hole: f32 = (ex * ex * 1.1 + ey * ey).sqrt() + (skin - 0.5) * 0.012
+                shade = shade * unit((hole - 0.036) * 34.0)
+                // Two slits for a nose.
+                let nx: f32 = (u - side * 0.02 - side * (v - 0.33) * 0.12).abs()
+                shade = shade * (1.0 - unit((0.0075 - nx) * 260.0) * unit((0.032 - (v - 0.335).abs()) * 90.0))
+            }
+            // Under the nose there is only mouth.
+            let gape: f32 = jaw_w - 0.036 + (crease - 0.5) * 0.02
+            let lip: f32 = 0.415 + 0.5 * u * u + (cloud(u * 40.0, 1.0, 64) - 0.5) * 0.02
+            let inside: f32 = unit((gape - u.abs()) * 90.0) * unit((v - lip) * 90.0) * unit((0.895 - 2.2 * u * u - v) * 70.0)
+            let tone: f32 = lit * shade * (1.0 - inside)
+            if inside > 0.35 {
+                // Teeth hang from the lip and stand in the jaw, thin and wet.
+                let at: f32 = (u + 1.0) * 74.0
+                let n: i32 = at.to_i32()
+                let off: f32 = (at - n.to_f32() - 0.5).abs()
+                let long: f32 = 0.02 + 0.055 * hash01(n, 1, 63)
+                let up: f32 = unit((lip + long - v) * 60.0) * (1.0 - off * 1.7)
+                let down: f32 = unit((v - 0.872 + long * 0.9) * 60.0) * (1.0 - off * 1.7)
+                tone = fmax(tone, fmax(up, down) * 0.8 * inside)
+                // A few threads have not let go yet.
+                if hash2(n, 7, 63) % 5 == 0 { tone = fmax(tone, unit(0.16 - off) * 1.6) }
+            }
+            let line: f32 = if y % 3 == 0 { 0.82 } else { 1.0 }
+            let a: u32 = (unit(tone * line) * 255.0).to_u32()
+            if a > 3 { c.dot(x, y, 0xdedace, a) }
+            for side in [-1.0f32, 1.0f32] {
+                let px: f32 = (u - side * 0.078 - 0.006 - lx * 0.014) * tall
+                let py: f32 = (v - 0.225 - side * 0.007 - ly * 0.014) * tall
+                let p: f32 = unit(tall * 0.006 + 0.75 - (px * px + py * py).sqrt())
+                if p > 0.01 { c.dot(x, y, WHITE, (p * 255.0).to_u32()) }
+            }
+        }
+    }
+}
+
+/// An icon that stands in red up to `level`; the rest of it is `dry`.
+pub fn Canvas.vessel(mut c: Canvas, mut t: Type, icon: u32, px: u32, x: i32, y: i32, level: f32, dry: u32) needs { std.os.Libc } {
+    let size: i32 = px.to_i32()
+    if !rect(x, y, size, size).meets(c.at) { return }
+    let g: Glyph = t.glyph(.Icon, px, icon, 0)
+    let inset: i32 = size / 12
+    let surface: i32 = y + size - inset - ((size - inset * 2).to_f32() * unit(level) + 0.5).to_i32()
+    let k: Rect = rect(x, y, size, size).cut(c.at)
+    for row in k.y..k.bottom() {
+        let ink: u32 = if level > 0.0 && row >= surface { RED } else { dry }
+        let from: u64 = g.off.to_u64() + ((row - y) * size + (k.x - x)).to_u64()
+        let to: u64 = c.index(k.x, row)
+        for i in 0..k.w.to_u64() {
+            let a: u32 = t.bits[from + i].to_u32()
+            if a != 0 { c.px[to + i] = over(c.px[to + i], ink, a) }
+        }
+    }
+}
+
+/// An icon in one flat colour.
+pub fn Canvas.mark(mut c: Canvas, mut t: Type, icon: u32, px: u32, x: i32, y: i32, rgb: u32) needs { std.os.Libc } {
+    if !rect(x, y, px.to_i32(), px.to_i32()).meets(c.at) { return }
+    let g: Glyph = t.glyph(.Icon, px, icon, 0)
+    c.stamp(t.bits, g, x, y, rgb, rgb, 0, 1)
+}
+
+/// Flat ink laid down with a dry brush: whole in the middle, torn where the stroke ends.
+pub fn Canvas.brush(mut c: Canvas, r: Rect, rgb: u32, seed: u32 = 31, torn: i32 = 26) {
+    let k: Rect = rect(r.x, r.y, r.w + 4, r.h).cut(c.at)
+    for y in k.y..k.bottom() {
+        let end: i32 = r.right() + (hash2(y, 1, seed) % 9).to_i32() - 5
+        let start: i32 = r.x + (hash2(y, 2, seed) % 3).to_i32()
+        for x in imax(k.x, start)..imin(k.right(), end) {
+            let bare: bool = x > end - torn && hash2(x / 5, y, seed) % 11 == 0
+            if !bare { c.dot(x, y, rgb, 255) }
+        }
+    }
+}
+
+/// A level: a slot with red brushed along it, and a white thread where it stops.
+pub fn Canvas.gutter(mut c: Canvas, r: Rect, level: f32, hot: bool, handle: bool = true) {
+    if !rect(r.x - 2, r.y - 4, r.w + 4, r.h + 8).meets(c.at) { return }
+    c.fill(r, 0x000000)
+    c.fill(rect(r.x, r.y, r.w, 1), 0x1d1c1a)
+    c.fill(rect(r.x, r.bottom() - 1, r.w, 1), if hot { 0x6b685f } else { 0x3a3835 })
+    let w: i32 = (unit(level) * r.w.to_f32() + 0.5).to_i32()
+    if w > 2 { c.brush(rect(r.x, r.y + 1, w, r.h - 2), RED) }
+    if handle { c.fill(rect(imin(r.right() - 2, r.x + w), r.y - 3, 2, r.h + 6), if hot { WHITE } else { BONE }) }
+}
+
+/// Text off the tape's own title generator, smeared warm to the left and cold to the right.
+pub fn Canvas.title(mut c: Canvas, mut t: Type, px: u32, x: f32, y: i32, s: str, rgb: u32) -> f32 needs { std.os.Libc } {
+    let _ = c.write(mut t, .Display, px, x - 1.5, y, s, SMEAR_WARM)
+    let _ = c.write(mut t, .Display, px, x + 1.5, y, s, SMEAR_COLD)
+    c.write(mut t, .Display, px, x, y, s, rgb)
+}
+
+/// Text cut to `room`.
+pub fn Canvas.write_fit(mut c: Canvas, mut t: Type, f: Face, px: u32, x: f32, y: i32, s: str, room: f32, rgb: u32) needs { std.os.Libc } {
+    let cut: str = t.fit(f, px, s, room)
+    let _ = c.write(mut t, f, px, x, y, cut, rgb)
+}
+
+/// Text that ends at `right`.
+pub fn Canvas.write_right(mut c: Canvas, mut t: Type, f: Face, px: u32, right: i32, y: i32, s: str, rgb: u32) needs { std.os.Libc } {
+    let w: f32 = t.measure(f, px, s)
+    let _ = c.write(mut t, f, px, right.to_f32() - w, y, s, rgb)
+}
+
+/// Where a surface ends: teeth that point up, and a thin edge that keeps it apart from dark windows.
+pub fn Canvas.lower_jaw(mut c: Canvas, w: i32, h: i32, shift: i32, seed: u32) {
+    c.fill(rect(0, h - 3, w, 3), 0x000000)
+    c.teeth(rect(0, 0, w, h), h - 1, -1, shift, seed, 17.0)
+    c.fill(rect(0, h - 1, w, 1), ASH)
+    c.fill(rect(0, 0, 1, h), ASH)
+    c.fill(rect(w - 1, 0, 1, h), ASH)
+}
+
+test "the tape is the same wherever a tile of it starts" {
+    let a: Canvas = Canvas.new()
+    a.aim(rect(0, 0, 64, 40))
+    a.tape(rect(0, 0, 64, 40))
+    a.teeth(rect(0, 0, 64, 40), 20, 1, 0, 5, 9.0)
+    let b: Canvas = Canvas.new()
+    b.aim(rect(17, 11, 30, 20))
+    b.tape(rect(0, 0, 64, 40))
+    b.teeth(rect(0, 0, 64, 40), 20, 1, 0, 5, 9.0)
+    let off: u64 = 0
+    for y in 11..31i32 { for x in 17..47i32 { if a.px[a.index(x, y)] != b.px[b.index(x, y)] { off += 1 } } }
+    assert off == 0
+}

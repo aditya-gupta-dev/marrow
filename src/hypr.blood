@@ -1,0 +1,402 @@
+/// Hyprland over its two sockets: one answers questions, the other tells what just happened.
+namespace marrow
+
+pub struct Hypr {
+    dir: str
+    /// The event stream; -1 when Hyprland is not there.
+    pub events: i32
+    line: std.bytes.Bytes
+    /// Every window and where it is. Once one has closed, Hyprland no longer says.
+    wins: Vec<Win>
+    screens: Vec<Screen>
+    /// Windows that closed since this was last emptied.
+    pub shut: Vec<u64>
+}
+
+@derive(Copy)
+pub struct Win {
+    addr: u64
+    pub at: Rect
+    /// Hyprland's number for the screen it is on.
+    pub screen: i64
+    space: i64
+    full: bool
+    /// Hyprland says it does not show. It says so of every window that has only just opened, too.
+    dim: bool
+    /// Not behind something full-screen, nor on a workspace that is not showing.
+    pub seen: bool
+    /// It was missing from the last list, and the event that says why may still be on its way.
+    gone: bool
+}
+
+pub struct Screen {
+    id: i64
+    pub name: str
+    pub x: i32
+    pub y: i32
+    /// In the same measure as where windows are.
+    pub w: i32
+    pub h: i32
+    /// The workspace on it, and the special one over that, if any.
+    space: i64
+    special: i64
+}
+
+pub fn Hypr.open(runtime: str, instance: str) -> Hypr needs { Os } {
+    let dir: str = "$runtime/hypr/$instance"
+    let events: i32 = dial("$dir/.socket2.sock") ?? -1
+    Hypr { dir, events, line: std.bytes.Bytes.with_capacity(512), wins: [], screens: [], shut: [] }
+}
+
+/// Asks one question and answers with everything Hyprland said; empty when it is not listening.
+pub fn Hypr.ask(h: Hypr, question: str) -> std.bytes.Bytes needs { Os } {
+    let got: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fd: i32 = dial("${h.dir}/.socket.sock") ?? return got
+    if (try send_all(fd, question)).is_ok() {
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        loop {
+            // A compositor that is busy for over a second is not going to be asked again.
+            let p: [PollFd; 1] = [PollFd { fd, events: POLLIN, revents: 0 }]
+            if (Os.poll(mut p, 1000) ?? 0) <= 0 { break }
+            let n: i64 = Os.read(fd, mut buf) ?? 0
+            if n <= 0 { break }
+            got.push_bytes(buf.view_of()[0..n.to_u64()])
+        }
+    }
+    let _ = Os.close(fd)
+    got
+}
+
+/// Runs a Lua dispatcher expression such as `hl.dsp.focus({workspace = 3})`.
+pub fn Hypr.dispatch(h: Hypr, lua: str) needs { Os } { let _ = h.ask("dispatch $lua") }
+
+pub fn Hypr.read_workspaces(h: Hypr, mut st: State) needs { Os } {
+    let b: std.bytes.Bytes = h.ask("j/workspaces")
+    if (try occupied_in(b)).ok() is .Some(mask) { st.occupied = mask }
+    let a: std.bytes.Bytes = h.ask("j/activeworkspace")
+    let id: i64 = std.json.Cursor.new(a).i64_or("id", 0) ?? 0
+    if id > 0 { st.workspace = id.to_i32() }
+}
+
+priv fn occupied_in(b: [u8]) -> u64 fails { std.json.Bad } {
+    let mask: u64 = 0
+    let list: std.json.Cursor = std.json.Cursor.new(b)
+    while list.next_elem()? is .Some(w) {
+        let id: i64 = w.i64_or("id", 0)?
+        if id > 0 && id < 64 && w.u64_or("windows", 0)? > 0 { mask |= 1u64 << id.to_u64() }
+    }
+    mask
+}
+
+pub fn Hypr.read_window(mut h: Hypr, mut st: State) needs { Os } {
+    let b: std.bytes.Bytes = h.ask("j/activewindow")
+    let c: std.json.Cursor = std.json.Cursor.new(b)
+    // No event tells of a window being resized, so the one in use is looked at whenever it is asked about.
+    if (try win_in(c)).ok() is .Some(w) { for i in 0..h.wins.len() { if h.wins[i].addr == w.addr { h.wins[i] = w } } }
+    st.class = c.str_or("class", "") ?? ""
+    st.title = one_line(c.str_or("title", "") ?? "")
+}
+
+/// A window as Hyprland describes it.
+priv fn win_in(c: std.json.Cursor) -> Win fails { std.json.Bad } {
+    let at: std.json.Cursor = c.field("at")?
+    let size: std.json.Cursor = c.field("size")?
+    // Menus and tooltips of X11 programs are windows too, but have no title.
+    let menu: bool = c.bool_or("xwayland", false)? && c.str_or("title", "")?.is_empty()
+    Win {
+        addr: address(c.str_or("address", "")?)
+        at: rect(at.index(0)?.as_i64()?.to_i32(), at.index(1)?.as_i64()?.to_i32(), size.index(0)?.as_i64()?.to_i32(), size.index(1)?.as_i64()?.to_i32())
+        screen: c.i64_or("monitor", -1)?
+        space: c.field("workspace")?.i64_or("id", 0)?
+        full: c.i64_or("fullscreen", 0)? != 0
+        dim: !c.bool_or("visible", true)?
+        seen: c.bool_or("mapped", true)? && !c.bool_or("hidden", false)? && !menu
+        gone: false
+    }
+}
+
+priv fn wins_in(b: [u8]) -> Vec<Win> fails { std.json.Bad } {
+    let out: Vec<Win> = []
+    let list: std.json.Cursor = std.json.Cursor.new(b)
+    while list.next_elem()? is .Some(w) { out.push(win_in(w)?) }
+    out
+}
+
+/// An address, with or without its `0x`.
+priv fn address(s: str) -> u64 {
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == 'x' { v = 0 } else if c >= '0' && c <= '9' { v = v << 4 | (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { v = v << 4 | (c - 'a').to_u64() + 10 }
+    }
+    v
+}
+
+priv fn screens_in(b: [u8]) -> Vec<Screen> fails { std.json.Bad } {
+    let out: Vec<Screen> = []
+    let list: std.json.Cursor = std.json.Cursor.new(b)
+    while list.next_elem()? is .Some(m) {
+        let scale: f64 = m.f64_or("scale", 1.0)?
+        let (w, h): (f64, f64) = (m.i64_or("width", 0)?.to_f64() / scale, m.i64_or("height", 0)?.to_f64() / scale)
+        let turned: bool = m.i64_or("transform", 0)? % 2 != 0
+        out.push(Screen {
+            w: (if turned { h } else { w }).round().to_i32(), h: (if turned { w } else { h }).round().to_i32()
+            id: m.i64_or("id", -1)?, name: m.str_or("name", "")?, x: m.i64_or("x", 0)?.to_i32(), y: m.i64_or("y", 0)?.to_i32()
+            space: m.field("activeWorkspace")?.i64_or("id", 0)?, special: m.field("specialWorkspace")?.i64_or("id", 0)?
+        })
+    }
+    out
+}
+
+/// Looks up where every window is now, and which of them can be seen.
+pub fn Hypr.read_places(mut h: Hypr) needs { Os } {
+    let m: std.bytes.Bytes = h.ask("j/monitors")
+    if (try screens_in(m)).ok() is .Some(all) { h.screens = move all }
+    let b: std.bytes.Bytes = h.ask("j/clients")
+    let now: Vec<Win> = wins_in(b) catch { _e => return }
+    look_over(mut now, h.screens)
+    h.wins = with_gone(h.wins, now)
+}
+
+/// Marks what cannot be seen where it is.
+priv fn look_over(mut wins: Vec<Win>, screens: Vec<Screen>) {
+    for i in 0..wins.len() {
+        let covered: bool = false
+        for w in wins { if wins[i].dim && w.full && w.space == wins[i].space && w.addr != wins[i].addr { covered = true } }
+        if covered || !shows(screens, wins[i].space) { wins[i].seen = false }
+    }
+}
+
+priv fn shows(all: Vec<Screen>, space: i64) -> bool {
+    for s in all { if s.space == space || (s.special != 0 && s.special == space) { return true } }
+    false
+}
+
+/// `now`, and for one more look whatever has just gone missing from it.
+priv fn with_gone(was: Vec<Win>, now: Vec<Win>) -> Vec<Win> {
+    let out: Vec<Win> = now.clone()
+    for w in was {
+        let there: bool = false
+        for n in now { if n.addr == w.addr { there = true } }
+        if !there && !w.gone { out.push(Win { addr: w.addr, at: w.at, screen: w.screen, space: w.space, full: w.full, dim: w.dim, seen: w.seen, gone: true }) }
+    }
+    out
+}
+
+/// What is known of window `addr`, for the last time.
+pub fn Hypr.take(mut h: Hypr, addr: u64) -> Option<Win> {
+    for i in 0..h.wins.len() {
+        if h.wins[i].addr != addr { continue }
+        let w: Win = h.wins[i]
+        let _ = try h.wins.remove(i)
+        return .Some(w)
+    }
+    .None
+}
+
+/// The screen window `w` is on.
+pub fn Hypr.screen(h: Hypr, w: Win) -> Option<view Screen> {
+    for s in h.screens { if s.id == w.screen { return .Some(s) } }
+    .None
+}
+
+/// Whether animations are on. Whoever turned them off in Hyprland wants none here either.
+pub fn Hypr.lively(h: Hypr) -> bool needs { Os } {
+    let b: std.bytes.Bytes = h.ask("j/getoption animations:enabled")
+    let c: std.json.Cursor = std.json.Cursor.new(b)
+    (c.bool_or("bool", true) ?? true) && (c.i64_or("int", 1) ?? 1) != 0
+}
+
+/// How something moves in Hyprland.
+pub struct Motion {
+    leaf: str
+    on: bool
+    speed: f64
+    bezier: str
+    style: str
+}
+
+priv const HOLD: str = "marrow-hold"
+
+/// How windows leave, as it is set now: how they move and how they fade.
+pub fn Hypr.endings(h: Hypr) -> Vec<Motion> needs { Os } {
+    let b: std.bytes.Bytes = h.ask("j/animations")
+    let all: Vec<Motion> = motions_in(b) catch { _e => return [] }
+    let out: Vec<Motion> = []
+    for leaf in ["windowsOut", "fadeOut"] { if motion_of(all, leaf) is .Some(m) { out.push(move m) } }
+    out
+}
+
+/// Only those that are set at all; the rest do as what they belong to does.
+priv fn motions_in(b: [u8]) -> Vec<Motion> fails { std.json.Bad } {
+    let out: Vec<Motion> = []
+    let both: std.json.Cursor = std.json.Cursor.new(b)
+    let .Some(list) = both.next_elem()? else { return out }
+    while list.next_elem()? is .Some(m) {
+        if !m.bool_or("overridden", false)? { continue }
+        out.push(Motion { leaf: m.str_or("name", "")?, on: m.bool_or("enabled", true)?, speed: m.f64_or("speed", 1.0)?, bezier: m.str_or("bezier", "")?, style: m.str_or("style", "")? })
+    }
+    out
+}
+
+priv fn motion_of(all: Vec<Motion>, leaf: str) -> Option<Motion> {
+    for name in [leaf.clone(), if leaf == "fadeOut" { "fade" } else { "windows" }, "global"] {
+        // What a marrow that did not end well left behind is not how it was.
+        for m in all { if m.leaf == name && m.bezier != HOLD { return .Some(Motion { leaf: leaf.clone(), on: m.on, speed: m.speed, bezier: m.bezier.clone(), style: m.style.clone() }) } }
+    }
+    .None
+}
+
+/// Windows stay as they are for most of a tenth of a second and are gone after that.
+pub fn Hypr.hold_endings(h: Hypr, ends: Vec<Motion>) needs { Os } {
+    let held: Vec<Motion> = []
+    for m in ends { held.push(Motion { leaf: m.leaf.clone(), on: true, speed: 1.0, bezier: HOLD, style: m.style.clone() }) }
+    let _ = h.ask("eval hl.curve(\"$HOLD\", {type = \"bezier\", points = {{1, 0}, {1, 0}}})")
+    h.set_motions(held)
+}
+
+pub fn Hypr.set_motions(h: Hypr, all: Vec<Motion>) needs { Os } {
+    for m in all {
+        let style: str = if m.style.is_empty() { "" } else { ", style = \"${m.style}\"" }
+        let _ = h.ask("eval hl.animation({leaf = \"${m.leaf}\", enabled = ${m.on}, speed = ${m.speed}, bezier = \"${m.bezier}\"$style})")
+    }
+}
+
+/// The layout in use, as a short name, but only when there is more than one to be in.
+pub fn Hypr.read_layout(h: Hypr, mut st: State) needs { Os } {
+    let b: std.bytes.Bytes = h.ask("j/devices")
+    st.layout = layout_in(b) ?? ""
+}
+
+priv fn layout_in(b: [u8]) -> str fails { std.json.Bad } {
+    let keys: std.json.Cursor = std.json.Cursor.new(b).field("keyboards")?
+    while keys.next_elem()? is .Some(k) {
+        if !k.bool_or("main", false)? { continue }
+        let all: Vec<str> = k.str_or("layout", "")?.split(",")
+        let at: u64 = k.u64_or("active_layout_index", 0)?
+        return if all.len() > 1 && at < all.len() { all[at].trim().clone() } else { "" }
+    }
+    ""
+}
+
+/// Titles come from web pages and song tags; control characters would show up as gaps.
+pub fn one_line(s: str) -> str {
+    let clean: bool = true
+    for i in 0..s.len() { if s.byte(i) < 32 { clean = false } }
+    if clean { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { out.push_byte(if s.byte(i) < 32 { ' ' } else { s.byte(i) }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What an event makes stale.
+@derive(Copy)
+pub struct Stale {
+    pub workspaces: bool
+    pub window: bool
+    pub places: bool
+    pub layout: bool
+    pub config: bool
+}
+
+/// Reads what has arrived. Events only say what to ask again, so a burst of them costs one look.
+pub fn Hypr.pump(mut h: Hypr, mut st: State) -> Stale needs { Os } {
+    let out: Stale = Stale { workspaces: false, window: false, places: false, layout: false, config: false }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n: i64 = Os.read(h.events, mut buf) ?? 0
+    if n <= 0 {
+        let _ = Os.close(h.events)
+        h.events = -1
+        return out
+    }
+    h.line.push_bytes(buf.view_of()[0..n.to_u64()])
+    let from: u64 = 0
+    for i in 0..h.line.len() {
+        if h.line.view_of()[i] != '\n' { continue }
+        note_event(h.line.view_of()[from..i], mut out, mut h.shut)
+        from = i + 1
+    }
+    h.line.consume(from)
+    if out.workspaces { st.urgent = 0 }
+    out
+}
+
+priv fn note_event(line: [u8], mut out: Stale, mut shut: Vec<u64>) {
+    let cut: u64 = 0
+    while cut < line.len() && line[cut] != '>' { cut += 1 }
+    let name: str = std.text.from_utf8_lossy(line[0..cut])
+    match name {
+        "workspacev2" | "focusedmonv2" | "createworkspacev2" | "destroyworkspacev2" | "movewindowv2" | "moveworkspacev2" => {
+            out.workspaces = true
+            out.places = true
+        }
+        "openwindow" | "closewindow" => {
+            out.workspaces = true
+            out.window = true
+            out.places = true
+            if name == "closewindow" && cut + 2 < line.len() { shut.push(address(std.text.from_utf8_lossy(line[cut + 2..]))) }
+        }
+        "changefloatingmode" | "fullscreen" | "activespecial" => { out.places = true }
+        "activewindowv2" | "windowtitlev2" => { out.window = true }
+        "activelayout" => { out.layout = true }
+        "configreloaded" => {
+            out.config = true
+            out.places = true
+            out.layout = true
+        }
+        _ => {}
+    }
+}
+
+test "workspaces with windows" {
+    assert occupied_in(b"[{\"id\": 1, \"windows\": 2}, {\"id\": 9, \"windows\": 0}, {\"id\": 3, \"windows\": 1}, {\"id\": -98, \"windows\": 4}]")? == 0b1010
+}
+
+test "layout shows only when there is a choice" {
+    assert layout_in(b"{\"mice\": [], \"keyboards\": [{\"layout\": \"us,de\", \"active_layout_index\": 0, \"main\": false}, {\"layout\": \"us,in\", \"active_layout_index\": 1, \"main\": true}]}")? == "in"
+    assert layout_in(b"{\"keyboards\": [{\"layout\": \"us\", \"active_layout_index\": 0, \"main\": true}]}")? == ""
+}
+
+test "events mark what to ask again" {
+    let s: Stale = Stale { workspaces: false, window: false, places: false, layout: false, config: false }
+    let shut: Vec<u64> = []
+    note_event(b"activewindowv2>>55ee", mut s, mut shut)
+    assert s.window && !s.workspaces && !s.places
+    note_event(b"workspacev2>>3,3", mut s, mut shut)
+    assert s.workspaces && s.places && shut.is_empty()
+    note_event(b"closewindow>>55d0c0ffee10", mut s, mut shut)
+    assert shut.len() == 1 && shut[0] == 0x55d0c0ffee10
+}
+
+test "a window that closed is known once more" {
+    let a: Vec<Win> = wins_in(b"[{\"address\": \"0x1f\", \"mapped\": true, \"hidden\": false, \"visible\": true, \"at\": [6, 55], \"size\": [900, 700], \"monitor\": 0, \"fullscreen\": 0, \"workspace\": {\"id\": 1}}, {\"address\": \"0x20\", \"mapped\": true, \"hidden\": false, \"visible\": true, \"at\": [6, 55], \"size\": [900, 700], \"monitor\": 0, \"fullscreen\": 0, \"workspace\": {\"id\": 1}}]")?
+    assert a.len() == 2 && a[0].seen && a[0].at == rect(6, 55, 900, 700) && a[0].screen == 0
+    let b: Vec<Win> = with_gone(a, [a[1]])
+    assert b.len() == 2 && b[1].addr == 0x1f && b[1].seen
+    assert with_gone(b, [a[1]]).len() == 1
+}
+
+test "what is covered or elsewhere is not seen, what has just opened is" {
+    let screens: Vec<Screen> = screens_in(b"[{\"id\": 0, \"name\": \"a\", \"activeWorkspace\": {\"id\": 1}, \"specialWorkspace\": {\"id\": 0}}, {\"id\": 1, \"name\": \"b\", \"activeWorkspace\": {\"id\": 2}, \"specialWorkspace\": {\"id\": 0}}]")?
+    let a: Vec<Win> = wins_in(b"[{\"address\": \"0x1\", \"mapped\": true, \"hidden\": false, \"visible\": false, \"at\": [6, 55], \"size\": [900, 700], \"monitor\": 0, \"fullscreen\": 0, \"workspace\": {\"id\": 1}}, {\"address\": \"0x2\", \"mapped\": true, \"hidden\": false, \"visible\": true, \"at\": [6, 55], \"size\": [900, 700], \"monitor\": 0, \"fullscreen\": 0, \"workspace\": {\"id\": 3}}, {\"address\": \"0x3\", \"mapped\": true, \"hidden\": false, \"visible\": false, \"at\": [6, 55], \"size\": [900, 700], \"monitor\": 0, \"fullscreen\": 0, \"workspace\": {\"id\": 2}}, {\"address\": \"0x4\", \"mapped\": true, \"hidden\": false, \"visible\": true, \"at\": [6, 55], \"size\": [900, 700], \"monitor\": 0, \"fullscreen\": 2, \"workspace\": {\"id\": 2}}]")?
+    look_over(mut a, screens)
+    assert a[0].seen && !a[1].seen && !a[2].seen && a[3].seen
+}
+
+test "an X11 menu is not an app" {
+    let w: Vec<Win> = wins_in(b"[{\"address\": \"0x1\", \"at\": [6, 55], \"size\": [300, 300], \"workspace\": {\"id\": 1}, \"xwayland\": true, \"title\": \"Steam\"}, {\"address\": \"0x2\", \"at\": [6, 55], \"size\": [300, 300], \"workspace\": {\"id\": 1}, \"xwayland\": true, \"title\": \"\"}, {\"address\": \"0x3\", \"at\": [6, 55], \"size\": [300, 300], \"workspace\": {\"id\": 1}, \"xwayland\": false, \"title\": \"\"}]")?
+    assert w[0].seen && !w[1].seen && w[2].seen
+}
+
+test "only workspaces on a screen show" {
+    let all: Vec<Screen> = screens_in(b"[{\"id\": 0, \"name\": \"eDP-1\", \"x\": 0, \"y\": 0, \"activeWorkspace\": {\"id\": 3}, \"specialWorkspace\": {\"id\": 0, \"name\": \"\"}}, {\"id\": 1, \"name\": \"HDMI-A-1\", \"x\": 1920, \"y\": -60, \"activeWorkspace\": {\"id\": 5}, \"specialWorkspace\": {\"id\": -98}}]")?
+    assert shows(all, 3) && shows(all, 5) && shows(all, -98) && !shows(all, 1) && !shows(all, 0)
+    assert all[1].name == "HDMI-A-1" && all[1].x == 1920 && all[1].y == -60
+}
+
+test "how windows leave is taken from what it belongs to when it is not set itself" {
+    let all: Vec<Motion> = motions_in(b"[[{\"name\":\"global\",\"overridden\":true,\"bezier\":\"default\",\"enabled\":true,\"speed\":8.00,\"style\":\"\"},{\"name\":\"fade\",\"overridden\":false,\"bezier\":\"\",\"enabled\":true,\"speed\":0.00,\"style\":\"\"},{\"name\":\"windows\",\"overridden\":true,\"bezier\":\"soft\",\"enabled\":true,\"speed\":2.50,\"style\":\"popin 90%\"},{\"name\":\"windowsOut\",\"overridden\":true,\"bezier\":\"marrow-hold\",\"enabled\":true,\"speed\":1.00,\"style\":\"\"}],[]]") ?? []
+    let fades: bool = if motion_of(all, "fadeOut") is .Some(m) { m.leaf == "fadeOut" && m.speed == 8.0 && m.bezier == "default" } else { false }
+    let moves: bool = if motion_of(all, "windowsOut") is .Some(m) { m.speed == 2.5 && m.bezier == "soft" && m.style == "popin 90%" } else { false }
+    assert fades && moves
+}

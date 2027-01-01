@@ -1,0 +1,395 @@
+/// Components: programs in any language that hang an icon in the bar and a section behind it. Each
+/// one connects to a socket, sends what its section shows as lines of text, and hears what was done
+/// to it. marrow lays out, paints and animates; a component never sees a pixel. The lines are
+/// described in sdk/PROTOCOL.md.
+namespace marrow
+
+pub const MOST_COMPONENTS: u64 = 16
+priv const MOST_ROWS: u64 = 200
+priv const MOST_BYTES: u64 = 131072
+
+@derive(Copy, Eq)
+pub enum Shape { Heading, Text, Title, Pair, Empty, Row, Choice, Level, Button, Field }
+
+/// One thing in a section. Without an `id` it is only there to be read.
+pub struct Widget {
+    pub shape: Shape
+    pub id: str
+    pub icon: u32
+    pub name: str
+    pub more: str
+    /// Out of 1000.
+    pub value: u32
+    pub on: bool
+}
+
+/// All a component shows at one moment. It is always sent whole.
+pub struct Scene {
+    /// What is in the bar: nothing at all, or the icon with what goes with it.
+    pub shown: bool
+    pub icon: u32
+    pub text: str
+    /// Out of 1000; an icon without a level is one flat colour.
+    pub level: Option<u32>
+    pub on: bool
+    pub turn: str
+    pub turned: bool
+    pub word: str
+    pub rows: Vec<Widget>
+    /// It held more than fits, and its component was told.
+    over: bool
+}
+
+pub struct Component {
+    pub fd: i32
+    pub id: str
+    pub title: str
+    icon: u32
+    pub now: Scene
+    next: Scene
+    inb: std.bytes.Bytes
+    /// Its section is the one in the panel.
+    pub lit: bool
+    /// It hung up, and goes as soon as nothing shows it.
+    pub gone: bool
+}
+
+pub fn Scene.new(icon: u32) -> Scene { Scene { shown: true, icon, text: "", level: .None, on: false, turn: "", turned: false, word: "", rows: [], over: false } }
+
+pub fn Component.new(fd: i32) -> Component {
+    Component { fd, id: "", title: "", icon: 0, now: Scene.new(0), next: Scene.new(0), inb: std.bytes.Bytes.new(), lit: false, gone: false }
+}
+
+/// Whether it has said who it is and is still there.
+pub fn Component.here(c: Component) -> bool { !c.id.is_empty() && !c.gone }
+
+pub fn Widget.to_sig(w: Widget) -> u64 {
+    sig(sig_text(sig_text(sig_text(w.icon.to_u64() + 1, w.name), w.more), w.id), w.value.to_u64() * 2 + lit(w.on))
+}
+
+priv fn piece(p: [str], i: u64) -> str { if i < p.len() { p[i].clone() } else { "" } }
+
+priv fn whole(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 6 { return .None }
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u32()
+    }
+    .Some(v)
+}
+
+priv fn out_of_1000(s: str) -> u32 { imin(1000, (whole(s) ?? 0).to_i32()).to_u32() }
+
+pub fn good_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 24 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+/// Takes one line. Answers whether what the component shows changed, and what was wrong if anything.
+/// `held` is the level somebody is dragging: it stays under the pointer whatever arrives.
+pub fn Component.take(mut c: Component, line: str, held: str) -> (bool, str) {
+    let p: Vec<str> = line.split("\t")
+    let wrong: str = ""
+    if c.id.is_empty() {
+        if p[0] != "hello" { return (false, "Say hello first.") }
+        if piece(p, 1) != "1" { return (false, "This marrow speaks version 1.") }
+        if !good_id(piece(p, 2)) { return (false, "A component's name is made of a-z, 0-9 and -, and has at most 24 of them.") }
+        for (name, _about) in ACTIONS { if name == piece(p, 2) { return (false, "\"$name\" is a word marrow uses itself. Pick another name.") } }
+        c.id = piece(p, 2)
+        c.title = if piece(p, 3).is_empty() { c.id.clone() } else { one_line(piece(p, 3)) }
+        c.icon = icon_named(piece(p, 4), mut wrong)
+        c.now = Scene.new(c.icon)
+        return (true, wrong)
+    }
+    let n: u64 = c.next.rows.len()
+    match p[0] {
+        "begin" => { c.next = Scene.new(c.icon) }
+        "end" => {
+            if !held.is_empty() {
+                for i in 0..n {
+                    if c.next.rows[i].id != held { continue }
+                    for old in c.now.rows { if old.id == held { c.next.rows[i].value = old.value } }
+                }
+            }
+            c.now = std.mem.replace(mut c.next, Scene.new(c.icon))
+            return (true, "")
+        }
+        "hide" => { c.next.shown = false }
+        "bar" => {
+            if !piece(p, 1).is_empty() { c.next.icon = icon_named(piece(p, 1), mut wrong) }
+            c.next.text = one_line(piece(p, 2))
+            c.next.level = if piece(p, 3).is_empty() { .None } else { .Some(out_of_1000(piece(p, 3))) }
+            c.next.on = piece(p, 4) == "1"
+        }
+        "switch" => {
+            c.next.turn = piece(p, 1)
+            c.next.turned = piece(p, 2) == "1"
+            c.next.word = one_line(piece(p, 3))
+        }
+        "heading" => c.add(.Heading, "", 0, piece(p, 1), "", 0, false)
+        "text" => c.add(.Text, "", 0, piece(p, 1), "", 0, false)
+        "title" => c.add(.Title, "", 0, piece(p, 1), piece(p, 2), 0, false)
+        "pair" => c.add(.Pair, "", 0, piece(p, 1), piece(p, 2), 0, false)
+        "empty" => c.add(.Empty, "", 0, piece(p, 1), "", 0, false)
+        "row" => c.add(.Row, piece(p, 1), icon_named(piece(p, 2), mut wrong), piece(p, 3), piece(p, 4), 0, piece(p, 5) == "1")
+        "choice" => c.add(.Choice, piece(p, 1), 0, piece(p, 2), "", 0, piece(p, 3) == "1")
+        "level" => c.add(.Level, piece(p, 1), icon_named(piece(p, 2), mut wrong), "", piece(p, 4), out_of_1000(piece(p, 3)), false)
+        "button" => c.add(.Button, piece(p, 1), icon_named(piece(p, 2), mut wrong), piece(p, 3), "", 0, piece(p, 4) == "1")
+        "field" => c.add(.Field, piece(p, 1), 0, piece(p, 2), "", 0, piece(p, 3) == "1")
+        _ => { wrong = "marrow does not know \"${p[0]}\"." }
+    }
+    if n >= MOST_ROWS && !c.next.over && !(p[0] is "begin" | "bar" | "hide" | "switch") {
+        c.next.over = true
+        wrong = "A section holds at most $MOST_ROWS things; the rest is left out."
+    }
+    (false, wrong)
+}
+
+priv fn Component.add(mut c: Component, shape: Shape, id: str, icon: u32, name: str, more: str, value: u32, on: bool) {
+    if c.next.rows.len() >= MOST_ROWS { return }
+    c.next.rows.push(Widget { shape, id: id.clone(), icon, name: one_line(name), more: one_line(more), value, on })
+}
+
+priv fn icon_named(s: str, mut wrong: str) -> u32 {
+    if s.is_empty() { return 0 }
+    for (name, icon) in ICON_NAMES { if name == s { return icon } }
+    wrong = "There is no icon called \"$s\"."
+    0
+}
+
+/// Sends one line. Whoever does not read what it is sent is cut off: marrow waits for no one.
+pub fn Component.send(mut c: Component, line: str) needs { Os } {
+    if c.fd < 0 { return }
+    let s: str = "$line\n"
+    if (Os.send(c.fd, s, MSG_NOSIGNAL | MSG_DONTWAIT) ?? 0) != s.len().to_i64() { c.hang_up() }
+}
+
+pub fn Component.hang_up(mut c: Component) needs { Os } {
+    if c.fd >= 0 { let _ = Os.close(c.fd) }
+    c.fd = -1
+    c.gone = true
+}
+
+/// Reads what has come. Answers whether anything on screen changed. `others` are the names taken.
+pub fn Component.pump(mut c: Component, others: [str], held: str) -> bool needs { Os } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n: i64 = Os.read(c.fd, mut buf) ?? 0
+    if n <= 0 {
+        c.hang_up()
+        return true
+    }
+    c.inb.push_bytes(buf.view_of()[0..n.to_u64()])
+    let news: bool = false
+    let at: u64 = 0
+    for i in 0..c.inb.len() {
+        if c.inb.byte(i) != '\n' { continue }
+        let line: str = std.text.from_utf8_lossy(c.inb.view_of()[at..i])
+        at = i + 1
+        let was_known: bool = !c.id.is_empty()
+        let (changed, wrong): (bool, str) = c.take(line, held)
+        if changed { news = true }
+        if !was_known {
+            if !c.id.is_empty() {
+                let taken: bool = false
+                for o in others { if o == c.id { taken = true } }
+                if taken {
+                    c.send("refused\tA component called \"${c.id}\" is already running.")
+                    c.id = ""
+                    c.hang_up()
+                    return true
+                }
+                c.send("welcome\t1")
+            } else {
+                c.send("refused\t$wrong")
+                c.hang_up()
+                return true
+            }
+        }
+        if !wrong.is_empty() { c.send("error\t$wrong") }
+        if c.gone { return true }
+    }
+    c.inb.consume(at)
+    if c.inb.len() > MOST_BYTES { c.hang_up() }
+    news
+}
+
+/// The widget that can be used and is called `name`, for pressing a button from a key binding.
+pub fn Component.named(c: Component, name: str) -> Option<str> {
+    let want: str = name.lower()
+    for w in c.now.rows { if !w.id.is_empty() && w.name.lower() == want { return .Some(w.id.clone()) } }
+    .None
+}
+
+// ---- In the panel
+
+pub fn Model.opened(m: Model) -> Option<u64> {
+    if m.ui.page != .Component { return .None }
+    // The latest, should one that hung up still be on its way out.
+    let at: Option<u64> = .None
+    for i in 0..m.components.len() { if m.components[i].id == m.ui.component { at = .Some(i) } }
+    at
+}
+
+/// The field that takes what is typed: the one that was clicked, or else the first.
+pub fn Model.typing(m: Model) -> Option<u64> {
+    let at: u64 = m.opened() ?? return .None
+    let first: Option<u64> = .None
+    for i in 0..m.components[at].now.rows.len() {
+        let w: view Widget = m.components[at].now.rows.get_view(i) ?? continue
+        if w.shape != .Field || w.id.is_empty() { continue }
+        if w.id == m.ui.pick { return .Some(i) }
+        if first is .None { first = .Some(i) }
+    }
+    first
+}
+
+pub fn component_rows(mut r: Rows, mut out: Vec<Zone>, mut t: Type, m: Model) needs { std.os.Libc } {
+    let at: u64 = m.opened() ?? return
+    let rows: view Vec<Widget> = m.components[at].now.rows
+    let typing: Option<u64> = m.typing()
+    let x: i32 = PAD
+    for i in 0..rows.len() {
+        let w: view Widget = rows.get_view(i) ?? continue
+        let a: u32 = i.to_u32()
+        let s: u64 = w.to_sig()
+        let used: bool = !w.id.is_empty()
+        if w.shape == .Button {
+            if i > 0 && rows[i - 1].shape != .Button { r.y += 6 }
+            // Buttons that follow one another stand side by side for as long as there is room.
+            let wide: i32 = if w.icon != 0 { 48 } else { imin(150, t.measure(.Bold, 15, w.name).ceil().to_i32()) + 26 }
+            if x + wide > PAD + INNER {
+                x = PAD
+                r.y += 38
+            }
+            r.put(mut out, if used { .Use } else { .Plain }, a, x, wide, 30, s)
+            x += wide + 10
+            if i + 1 >= rows.len() || rows[i + 1].shape != .Button {
+                x = PAD
+                r.y += 42
+            }
+            continue
+        }
+        match w.shape {
+            .Heading => {
+                if i > 0 { r.y += 8 }
+                r.put(mut out, .Plain, a, PAD, INNER, 20, s)
+                r.y += 24
+            }
+            .Text => {
+                let h: i32 = t.wrap(.Text, 15, w.name, INNER.to_f32(), 8).len().to_i32() * 20
+                r.put(mut out, .Plain, a, PAD, INNER, h + 4, s)
+                r.y += h + 12
+            }
+            .Title => {
+                let h: i32 = if w.more.is_empty() { 30 } else { 52 }
+                r.put(mut out, .Plain, a, PAD - 2, INNER + 4, h, s)
+                r.y += h + 8
+            }
+            .Pair => {
+                r.put(mut out, .Plain, a, PAD, INNER, 22, s)
+                r.y += 26
+            }
+            .Empty => {
+                face_rows(mut r, mut out, m)
+                let h: i32 = t.wrap(.Text, 15, w.name, INNER.to_f32(), 8).len().to_i32() * 20
+                r.put(mut out, .Plain, a, PAD, INNER, h + 4, s)
+                r.y += h + 12
+            }
+            .Row => {
+                r.put(mut out, if used { .Use } else { .Plain }, a, PAD - 8, INNER + 16, 36, s)
+                r.y += 38
+            }
+            .Choice => {
+                r.put(mut out, if used { .Use } else { .Plain }, a, PAD, INNER, 28, s)
+                r.y += if i + 1 < rows.len() && rows[i + 1].shape == .Choice { 28 } else { 38 }
+            }
+            .Level => {
+                let left: i32 = if w.icon == 0 { 0 } else { 36 }
+                let right: i32 = if w.more.is_empty() { 0 } else { t.measure(.Display, 25, w.more).ceil().to_i32() + 12 }
+                if left > 0 { r.put(mut out, .Plain, a | 1 << 16, PAD - 6, 34, 32, s) }
+                r.put(mut out, if used { .Slide } else { .Plain }, a, PAD + left, imax(40, INNER - left - right), 32, s)
+                if right > 0 { r.put(mut out, .Plain, a | 2 << 16, PAD + INNER - right + 4, right - 4, 32, s) }
+                r.y += 36
+            }
+            .Field => {
+                let live: bool = typing == .Some(i)
+                r.put(mut out, if used { .Line } else { .Plain }, a, PAD, INNER, 34, sig(if live { sig_text(s, m.ui.field) } else { s }, lit(live)))
+                r.y += 44
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn draw_widget(mut c: Canvas, mut t: Type, m: Model, z: Zone, hot: bool) needs { std.os.Libc } {
+    let at: u64 = m.opened() ?? return
+    let i: u64 = (z.arg & 0xffff).to_u64()
+    let w: view Widget = m.components[at].now.rows.get_view(i) ?? return
+    let r: Rect = z.r
+    let fx: f32 = r.x.to_f32()
+    match w.shape {
+        .Heading => { c.write_fit(mut t, .Text, 15, fx, r.y + 14, w.name, INNER.to_f32(), GREY) }
+        .Text | .Empty => {
+            let y: i32 = r.y + 14
+            for l in t.wrap(.Text, 15, w.name, INNER.to_f32(), 8) {
+                let _ = c.write(mut t, .Text, 15, fx, y, l, if w.shape == .Empty { GREY } else { BONE })
+                y += 20
+            }
+        }
+        .Title => {
+            c.write_fit(mut t, .Bold, 23, fx + 2.0, r.y + 21, w.name, INNER.to_f32(), WHITE)
+            c.write_fit(mut t, .Text, 16, fx + 2.0, r.y + 44, w.more, INNER.to_f32(), GREY)
+        }
+        .Pair => {
+            let more: str = t.fit(.Text, 15, w.more, INNER.to_f32() * 0.6)
+            let room: f32 = INNER.to_f32() - t.measure(.Text, 15, more) - 12.0
+            c.write_fit(mut t, .Text, 15, fx, r.y + 15, w.name, room, GREY)
+            c.write_right(mut t, .Text, 15, r.right(), r.y + 15, more, BONE)
+        }
+        .Row => {
+            row_ground(mut c, r, hot, false)
+            if w.icon != 0 { c.mark(mut t, w.icon, 20, r.x + 8, r.y + 8, if w.on { RED } else { GREY }) }
+            let more: str = t.fit(.Text, 15, w.more, 170.0)
+            c.write_right(mut t, .Text, 15, r.right() - 8, r.y + 23, more, if w.on { 0xf0695c } else { GREY })
+            let from: i32 = if w.icon != 0 { 40 } else { 8 }
+            let room: f32 = (r.w - from - 18).to_f32() - t.measure(.Text, 15, more)
+            c.write_fit(mut t, .Bold, 16, fx + from.to_f32(), r.y + 23, w.name, room, if w.on || hot { WHITE } else { 0xb9b5a8 })
+        }
+        .Choice => choice(mut c, mut t, r, w.name, w.on, hot)
+        .Level => match z.arg >> 16 {
+            1 => c.vessel(mut t, w.icon, 22, r.x + 5, r.y + 4, w.value.to_f32() / 1000.0, 0x55524b)
+            2 => c.write_right(mut t, .Display, 25, r.right(), r.y + 24, w.more, WHITE)
+            _ => c.gutter(rect(r.x, r.y + 10, r.w, 12), w.value.to_f32() / 1000.0, hot, z.part == .Slide)
+        }
+        .Button => if w.icon == 0 { button(mut c, mut t, r, w.name, w.on, hot) } else {
+            c.brush(r, if hot { RED } else if w.on { BONE } else { 0x35332f }, 3, 9)
+            c.mark(mut t, w.icon, 18, r.x + 14, r.y + 6, if hot || w.on { 0x000000 } else { BONE })
+        }
+        .Field => {
+            let live: bool = m.typing() == .Some(i)
+            draw_field(mut c, mut t, r, if live { m.ui.field } else { "" }, w.name, !w.on, live)
+        }
+    }
+}
+
+test "a component is shown as it last described itself, and only once it is done" {
+    let c: Component = Component.new(-1)
+    assert !c.take("begin", "").1.is_empty() && !c.here()
+    assert !c.take("hello\t1\tWrong Name", "").1.is_empty() && !c.take("hello\t1\tsound", "").1.is_empty()
+    assert c.take("hello\t1\tmusic\tMusic\tnote", "") == (true, "") && c.here() && c.title == "Music"
+    for l in ["begin", "bar\t\tA song\t250\t1", "title\tA song\tSomeone", "level\tseek\t\t250\t1:02", "button\tb1\tplay\tPlay\t1"] { assert c.take(l, "") == (false, "") }
+    assert c.now.rows.is_empty() && c.now.text.is_empty()
+    assert c.take("end", "").0 && c.now.rows.len() == 3 && c.now.text == "A song" && c.now.level == .Some(250)
+    assert c.named("play") == .Some("b1") && c.named("A song") is .None
+    // What is being dragged keeps its place; the rest moves on.
+    c.now.rows[1].value = 800
+    for l in ["begin", "level\tseek\t\t260", "level\tother\t\t9999"] { let _ = c.take(l, "seek") }
+    assert c.take("end", "seek").0 && c.now.rows[0].value == 800 && c.now.rows[1].value == 1000 && c.now.shown
+    assert !c.take("row\tx\tghost\tName", "").1.is_empty() && !c.take("dance", "").1.is_empty()
+}

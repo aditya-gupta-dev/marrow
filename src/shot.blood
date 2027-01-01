@@ -1,0 +1,138 @@
+/// Design bench: paints the bar or a section of the panel from made-up state into a PPM file, with
+/// no compositor involved. `blood run marrow.shot.main -- bar out.ppm`. Not part of the shell.
+namespace marrow
+
+priv fn program(name: str, level: u32, on: u32) -> Device { Device { index: on, id: name.clone(), name: name.clone(), level, channels: 2, muted: false, on } }
+
+priv fn air(ssid: str, strength: u32, lock: Lock, known: bool, here: bool) -> Net { Net { ssid: ssid.clone(), ap: "", strength, lock, known, here } }
+
+priv fn gadget(name: str, icon: u32, paired: bool, connected: bool, charge: u32) -> Gadget { Gadget { path: name.clone(), name: name.clone(), icon, paired, connected, charge } }
+
+priv fn note(mut n: Notes, app: str, title: str, body: str, urgency: u32, at: str, move actions: Vec<(str, str)>) {
+    let x: Note = Note { id: n.all.len().to_u32() + 1, overheard: false, app: app.clone(), title: title.clone(), body: body.clone(), lines: [], actions, opens: false, urgency, at: at.clone(), until: FOREVER, seen: false, passing: false, resident: false }
+    n.all.push(move x)
+}
+
+pub fn sample() -> Model {
+    let m: Model = Model.new()
+    m.st.workspace = 3
+    m.st.occupied = 0b1000101110
+    m.st.class = "kitty"
+    m.st.title = "~/dev/bl/marrow: blood build --release"
+    m.st.clock = "23:47"
+    m.st.date = "Friday 1 January"
+    m.st.cores = [4, 22, 9, 61, 3, 15, 88, 7, 30, 12, 5, 100]
+    m.st.cpu = 24
+    m.st.memory = 62
+    m.st.swap = 38
+    m.st.battery = Battery { present: true, percent: 71, charge: .Draining, power: 142, minutes: 176, health: 83 }
+    m.st.light = 55
+    m.st.has_light = true
+    m.st.key_light = 1
+    m.st.key_light_max = 3
+    m.st.out = Level { known: true, level: 42000, muted: false, name: "Speakers" }
+    m.st.mic = Level { known: true, level: 52000, muted: true, name: "Internal microphone" }
+    m.st.wifi_on = true
+    m.st.wifi = "Hollow Creek"
+    m.st.wifi_strength = 78
+    m.st.bt_on = true
+    m.st.unread = 2
+    m.st.profile = 2
+    m.au.sinks = [program("Speakers", 42000, 1), program("USB headset", 52000, 2)]
+    m.au.sink = "Speakers"
+    m.au.sources = [program("Internal microphone", 52000, 1), program("USB headset", 52000, 2)]
+    m.au.source = "Internal microphone"
+    m.au.streams = [program("Firefox", 60000, 1), program("mpv", 30000, 1)]
+    m.au.recorders = [program("Discord", 65536, 1)]
+    m.wf.dev = "/dev/1"
+    m.wf.nets = [air("Hollow Creek", 78, .Password, true, true), air("Attic", 54, .Password, true, false), air("Cellar 5G", 66, .Password, false, false), air("Visitors", 40, .Open, false, false), air("Lab", 31, .Office, false, false), air("Mill Road 12", 22, .Password, false, false)]
+    m.wf.said = "The password was not accepted. Check it and try again."
+    m.wf.said_of = "Cellar 5G"
+    m.bl.gadgets = [gadget("WH-1000XM4", ICON_HEADPHONES, true, true, 64), gadget("MX Keys", ICON_KEYS, true, false, 101), gadget("Pixel", ICON_PHONE, false, false, 101), gadget("Old mouse", ICON_MOUSE, false, false, 101)]
+    m.bl.question = .Match
+    m.bl.about = "Pixel"
+    m.bl.code = "049213"
+    m.notes.mine = true
+    note(mut m.notes, "Signal", "Mara", "Did you hear that too? It came from under the stairs again and this time it said my name.", 1, "23:46", [("r", "Reply"), ("m", "Mark as read")])
+    note(mut m.notes, "marrow", "Battery almost empty", "5% left. Plug in the charger.", 2, "23:41", [])
+    note(mut m.notes, "Firefox", "Download finished", "tape_04_restored.mkv", 1, "23:12", [])
+    m.keys.binds = [
+        Bind { combo: "SUPER + W", mods: 64, key: "W", text: "Show Wi-Fi" }, Bind { combo: "XF86AudioMute", mods: 0, key: "XF86AudioMute", text: "Mute the speakers" }
+        Bind { combo: "SUPER + SHIFT + N", mods: 65, key: "N", text: "Show notifications" }
+    ]
+    let c: Component = Component.new(-1)
+    for l in ["hello\t1\tmusic\tMusic\tnote", "begin", "bar\t\tRaining Blood\t\t1", "title\tRaining Blood\tSlayer", "level\ta\t\t420", "pair\t1:47\t4:14", "button\tb\tprevious\tPrevious", "button\tc\tpause\tPause\t1", "button\td\tnext\tNext", "heading\tPlayers", "choice\te\tSpotify\t1", "choice\tf\tFirefox", "heading\tThe rest", "text\tA paragraph that is long enough to need a second line in the panel.", "row\tg\tfolder\tTapes\t12 songs", "row\th\tdrop\tChosen\tPlaying\t1", "level\ti\tspeaker\t620\t62%", "field\tj\tFind a song", "button\tk\t\tShuffle\t1", "button\tl\t\tClear the queue", "switch\tm\t1\tOn", "end"] { let _ = c.take(l, "") }
+    m.components.push(move c)
+    m.ui.component = "music"
+    m.keys.off = [("XF86AudioMute", "Mute the speakers")]
+    m
+}
+
+namespace marrow.shot
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, marrow.Os } {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 2 { return 2 }
+        let m: marrow.Model = marrow.sample()
+        let t: marrow.Type = marrow.Type.new()
+        let c: marrow.Canvas = marrow.Canvas.new()
+        let (photo, coat): (marrow.Photo, marrow.Coat) = (marrow.Photo.none(), marrow.Coat.none())
+        let zones: Vec<marrow.Zone> = []
+        let runs: Vec<marrow.Drip> = []
+        for i in 0..m.notes.all.len() { m.notes.all[i].lines = t.wrap(.Text, 15, m.notes.all[i].body, marrow.NOTE_ROOM, 3) }
+        let what: str = args[0].clone()
+        let age: f32 = if args.len() > 2 { (std.text.parse_u64(args[2]) ?? 0).to_f32() } else { 0.0 }
+        let bare: bool = args.len() > 2
+        if bare {
+            m.wf.nets = []
+            m.bl.gadgets = []
+            m.bl.question = .None
+            m.notes.all = []
+            m.notes.mine = false
+        }
+        m.ui.page = match what { "wifi" => .Wifi, "bluetooth" => .Bluetooth, "power" => .Power, "notices" => .Notices, "keys" => .Keys, "component" => .Component, _ => .Sound }
+        m.ui.pick = match what { "wifi" => "Cellar 5G", "bluetooth" => "WH-1000XM4", _ => "" }
+        m.ui.field = if what == "component" { "" } else { "dont open" }
+        let w: i32 = match what { "bar" => 1920, "osd" => marrow.OSD_W, "popups" => marrow.POPUP_W, "cat" => 1000, _ => marrow.PANEL_W }
+        let h: i32 = match what {
+            "bar" => marrow.BAR_H + marrow.BAR_DRIP
+            "osd" => marrow.OSD_H
+            "cat" => 600
+            "bleed" => marrow.BLEED_H
+            "popups" => marrow.popup_zones(m, mut t, .None, 0, mut zones)
+            _ => marrow.panel_zones(m, mut t, .None, 0, mut zones)
+        }
+        if what == "bar" {
+            marrow.drips(m.st.cores, w, mut runs)
+            marrow.bar_zones(m.st, m.components, mut t, w, .None, 0, "", 3.0, .Speaker, mut zones)
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400000)
+        out.push_str("P6\n$w $h\n255\n")
+        let y: i32 = 0
+        let clock: std.time.Timer = std.time.Timer.start()
+        while y < h {
+            let rows: i32 = marrow.imin(h - y, marrow.TILE.to_i32() / w)
+            c.aim(marrow.rect(0, y, w, rows))
+            match what {
+                "bar" => marrow.draw_bar(mut c, mut t, m.st, m.components, zones, runs, w, 3.0, .Speaker, .None, 0, "")
+                "osd" => marrow.draw_osd(mut c, mut t, m.st, .Speaker, w, h)
+                "cat" => c.meal(marrow.Meal { win: marrow.rect(30, 40, 700, 440), high: h, x: 720.0, r: marrow.CAT_R }, age, mut photo, mut coat)
+                "bleed" => c.bleed(w, h, age, 7)
+                "popups" => marrow.draw_popups(mut c, mut t, m, zones, .None, 0)
+                _ => marrow.draw_panel(mut c, mut t, m, zones, w, h, 1508, .None, 0)
+            }
+            for i in 0..(rows * w).to_u64() {
+                // Lay it over a mid grey-blue, the way it will float over windows.
+                let p: u32 = c.px[i]
+                let ia: u32 = 255 - (p >> 24)
+                out.push_byte((((p >> 16) & 255) + 58 * ia / 255).to_u8())
+                out.push_byte((((p >> 8) & 255) + 64 * ia / 255).to_u8())
+                out.push_byte(((p & 255) + 72 * ia / 255).to_u8())
+            }
+            y += rows
+        }
+        std.sys.Stdio.eprintln("$what: $w x $h painted in ${clock.elapsed_ns() / 1000} us, ${t.bits.len()} glyph bytes")
+        if (try std.sys.Fs.write(args[1], std.bytes.Bytes.into_vec(move out))).is_ok() { 0 } else { 1 }
+    }
+}

@@ -1,0 +1,261 @@
+/// The bar is an upper jaw: teeth along its lower edge, and a string of drool for every processor
+/// core, as long as the core is busy.
+namespace marrow
+
+/// How tall the bar is, and how far its teeth and drool hang below it. Windows start below both.
+pub const BAR_H: i32 = 38
+pub const BAR_DRIP: i32 = 12
+pub const TEETH: f32 = 11.0
+pub const JAW_SEED: u32 = 5
+priv const BASE: i32 = 24
+priv const EYE_W: i32 = 21
+priv const EYE_X: i32 = 42
+
+/// Where each string hangs. The places are irregular but fixed; only the lengths follow the load.
+pub fn drips(cores: [u8], w: i32, mut out: Vec<Drip>) {
+    out.clear()
+    if cores.is_empty() { return }
+    let most: u64 = imax(1, w / 64).to_u64()
+    let n: u64 = if cores.len() < most { cores.len() } else { most }
+    let gap: f32 = w.to_f32() / n.to_f32()
+    for i in 0..n {
+        let from: u64 = i * cores.len() / n
+        let till: u64 = (i + 1) * cores.len() / n
+        let load: u32 = 0
+        for j in from..till { if cores[j].to_u32() > load { load = cores[j].to_u32() } }
+        let k: i32 = i.to_i32()
+        let t: f32 = load.to_f32() / 100.0
+        out.push(Drip {
+            x: ((i.to_f32() + 0.5 + (hash01(k, 3, 90) - 0.5) * 0.62) * gap).floor() + 0.5
+            r: 1.0 + hash01(k, 4, 90) * 0.7
+            len: 2.5 + (BAR_DRIP.to_f32() - 6.5) * t.sqrt()
+            hot: unit(t * 1.6 - 0.45)
+        })
+    }
+}
+
+/// Everything that can look different when a string grows or shrinks.
+pub fn drip_zone(d: Drip) -> Rect { rect(d.x.to_i32() - 5, BAR_H - 1, 11, BAR_DRIP + 1) }
+
+/// How far open the eye of workspace `id` is, while the gaze travels from one to the next.
+pub fn openness(st: State, gaze: f32, id: i32) -> f32 {
+    let near: f32 = unit(1.0 - (gaze - id.to_f32()).abs())
+    let rest: f32 = if bit(st.urgent, id) { 1.0 } else if bit(st.occupied, id) { 0.5 } else { 0.0 }
+    fmax(near, rest)
+}
+
+/// Lays the bar out left to right. Text is measured here and only here.
+pub fn bar_zones(st: State, all: Vec<Component>, mut t: Type, w: i32, hover: Part, hover_arg: u32, hint: str, gaze: f32, open: Part, mut out: Vec<Zone>) needs { std.os.Libc } {
+    out.clear()
+    out.push(Zone { part: .Number, arg: 0, r: rect(0, 0, EYE_X - 2, BAR_H - 3), sig: sig(1, st.workspace.to_u64()) })
+    for id in 1..=10i32 {
+        let x: i32 = EYE_X + (id - 1) * EYE_W + (if id > 5 { 12 } else { 0 })
+        let o: u64 = (openness(st, gaze, id) * 64.0).to_u32().to_u64()
+        let s: u64 = sig(sig(o, lit(id == st.workspace) * 4 + lit(bit(st.urgent, id)) * 2 + lit(bit(st.occupied, id))), lit(hover == .Eye && hover_arg == id.to_u32()))
+        out.push(Zone { part: .Eye, arg: id.to_u32(), r: rect(x, 0, EYE_W, BAR_H - 3), sig: s })
+    }
+    let x: i32 = EYE_X + 10 * EYE_W + 12 + 18
+
+    let r: i32 = w - 12
+    if st.battery.present {
+        let b: Battery = st.battery
+        let bw: i32 = 26 + t.measure(.Bold, 15, "${b.percent}%").ceil().to_i32()
+        out.push(Zone { part: .Battery, arg: 0, r: rect(r - bw, 0, bw, BAR_H - 3), sig: sig(sig(b.percent.to_u64(), if b.charge == .Draining { 0 } else { 1 }), lit(hover == .Battery) * 2 + lit(open == .Battery)) })
+        r -= bw + 6
+    }
+    r = vessel_zone(mut out, r, .Bluetooth, true, sig(lit(st.bt_on), lit(st.bt.is_empty())), hover, open)
+    r = vessel_zone(mut out, r, .Wifi, true, sig(sig(lit(st.wired), if st.wifi.is_empty() { 0 } else { st.wifi_strength.to_u64() + 1 }), lit(st.wifi_on)), hover, open)
+    r = vessel_zone(mut out, r, .Light, st.has_light, st.light.to_u64(), hover, open)
+    r = vessel_zone(mut out, r, .Mic, st.mic.known, level_sig(st.mic), hover, open)
+    r = vessel_zone(mut out, r, .Speaker, st.out.known, level_sig(st.out), hover, open)
+    let many: i32 = if st.unread == 0 { 0 } else { t.measure(.Bold, 15, "${st.unread}").ceil().to_i32() + 4 }
+    out.push(Zone { part: .Bell, arg: 0, r: rect(r - 28 - many, 0, 28 + many, BAR_H - 3), sig: sig(sig(st.unread.to_u64(), lit(st.quiet)), lit(hover == .Bell) * 2 + lit(open == .Bell)) })
+    r -= 28 + many
+    for i in 0..all.len() {
+        let c: view Component = all.get_view(i) ?? continue
+        if !c.here() || !c.now.shown { continue }
+        // The meters, the date and the clock come first on a narrow screen.
+        let room: i32 = imin(160, r - 28 - w / 2 - 480)
+        let tw: i32 = if c.now.text.is_empty() || room < 40 { 0 } else { imin(room, t.measure(.Bold, 15, c.now.text).ceil().to_i32()) + 6 }
+        let look: u64 = lit(hover == .Component && hover_arg == i.to_u32()) * 4 + lit(c.lit) * 2 + lit(c.now.on)
+        r -= 28 + tw
+        out.push(Zone { part: .Component, arg: i.to_u32(), r: rect(r, 0, 28 + tw, BAR_H - 3), sig: sig(sig_text(c.now.icon.to_u64() * 2048 + (c.now.level ?? 2000).to_u64(), c.now.text), look) })
+    }
+    if !st.layout.is_empty() {
+        let lw: i32 = t.measure(.Text, 15, st.layout).ceil().to_i32()
+        r -= lw + 8
+        out.push(Zone { part: .Layout, arg: 0, r: rect(r, 0, lw, BAR_H - 3), sig: sig_text(3, st.layout) })
+    }
+    r -= 16
+
+    // The clock stands in the middle of the screen, whatever its neighbours do, and a meter that
+    // would run into the date is left out.
+    let cw: i32 = t.measure(.Display, 38, st.clock).ceil().to_i32()
+    let dw: i32 = t.measure(.Text, 15, st.date).ceil().to_i32()
+    let cx: i32 = w / 2 - cw / 2
+    let till: i32 = cx + cw + dw + 28
+    r = meter_zone(mut out, mut t, r, .Swap, "Swap", st.swap, st.swap > 0, till)
+    r = meter_zone(mut out, mut t, r, .Memory, "Memory", st.memory, true, till)
+    r = meter_zone(mut out, mut t, r, .Cpu, "CPU", st.cpu, true, till)
+
+    out.push(Zone { part: .Clock, arg: cw.to_u32(), r: rect(cx - 4, 0, cw + 16 + dw + 4, BAR_H - 3), sig: sig_text(sig_text(4, st.clock), st.date) })
+    let tr: Rect = rect(x, 0, imax(0, cx - 28 - x), BAR_H - 3)
+    out.push(Zone { part: .Title, arg: 0, r: tr, sig: if hint.is_empty() { sig(sig_text(sig_text(7, st.class), st.title), st.workspace.to_u64()) } else { sig_text(8, hint) } })
+}
+
+pub fn bit(mask: u64, id: i32) -> bool { id >= 0 && id < 64 && (mask >> id.to_u64()) & 1 == 1 }
+pub fn lit(on: bool) -> u64 { if on { 1 } else { 0 } }
+pub fn level_sig(l: Level) -> u64 { if l.muted { 1000 } else { l.percent().to_u64() } }
+
+priv fn vessel_zone(mut out: Vec<Zone>, r: i32, part: Part, shown: bool, s: u64, hover: Part, open: Part) -> i32 {
+    if !shown { return r }
+    out.push(Zone { part, arg: 0, r: rect(r - 28, 0, 28, BAR_H - 3), sig: sig(s, lit(hover == part) * 2 + lit(open == part)) })
+    r - 28
+}
+
+priv fn meter_zone(mut out: Vec<Zone>, mut t: Type, r: i32, part: Part, name: str, v: u32, shown: bool, till: i32) -> i32 needs { std.os.Libc } {
+    if !shown { return r }
+    // Wide enough for three digits, so the bar does not shuffle when a number grows.
+    let label: i32 = t.measure(.Text, 14, name).ceil().to_i32() + 7
+    let w: i32 = label + t.measure(.Bold, 15, "00%").ceil().to_i32() + 4
+    if r - w < till { return r }
+    out.push(Zone { part, arg: 0, r: rect(r - w, 0, w, BAR_H - 3), sig: 0 })
+    // These change every few seconds, so only the number and the level are painted again.
+    out.push(Zone { part: .Level, arg: 0, r: rect(r - w + label - 3, BASE - 15, w - label + 5, 19), sig: v.to_u64() })
+    out.push(Zone { part: .Level, arg: 0, r: rect(r - w - 1, BASE + 4, w + 2, 6), sig: v.to_u64() })
+    r - w - 16
+}
+
+/// Paints the part of the bar that `c` looks at.
+pub fn draw_bar(mut c: Canvas, mut t: Type, st: State, all: Vec<Component>, zones: [Zone], runs: [Drip], w: i32, gaze: f32, open: Part, hover: Part, hover_arg: u32, hint: str) needs { std.os.Libc } {
+    c.tape(rect(0, 0, w, BAR_H))
+    c.teeth(rect(0, 0, w, BAR_H + BAR_DRIP), BAR_H, 1, 0, JAW_SEED, TEETH)
+    for d in runs { c.drool(BAR_H, d) }
+    for z in zones {
+        if z.r.meets(c.at) { draw_part(mut c, mut t, st, all, z, gaze, open, hover, hover_arg, hint) }
+    }
+}
+
+priv fn draw_part(mut c: Canvas, mut t: Type, st: State, all: Vec<Component>, z: Zone, gaze: f32, open: Part, hover: Part, hover_arg: u32, hint: str) needs { std.os.Libc } {
+    let x: i32 = z.r.x
+    let fx: f32 = x.to_f32()
+    let ink: u32 = if open == z.part { WHITE } else if hover == z.part { BONE } else { 0x6a675f }
+    match z.part {
+        .Number => {
+            let nw: f32 = t.measure(.Display, 38, "${st.workspace}")
+            let _ = c.title(mut t, 38, (z.r.w.to_f32() - nw) * 0.5 + 2.0, 30, "${st.workspace}", WHITE)
+        }
+        .Eye => {
+            let id: i32 = z.arg.to_i32()
+            let active: bool = id == st.workspace
+            let o: f32 = openness(st, gaze, id)
+            let skin: u32 = if bit(st.urgent, id) { RED } else if bit(st.occupied, id) || o > 0.3 { mix(0x7d796f, BONE, (unit(o * 2.0 - 1.0) * 255.0).to_u32()) } else if hover == .Eye && hover_arg == z.arg { GREY } else { 0x5c5951 }
+            c.eye(fx + EYE_W.to_f32() * 0.5, 19.0, 9.0, fmax(0.06, o), skin, if active || bit(st.urgent, id) { WHITE } else { 0 })
+        }
+        .Title => if !hint.is_empty() {
+            let s: str = t.fit(.Text, 15, hint, z.r.w.to_f32())
+            let _ = c.write(mut t, .Text, 15, fx, BASE, s, BONE)
+        } else if st.title.is_empty() && st.class.is_empty() {
+            let _ = c.write(mut t, .Text, 15, fx, BASE, "Nothing is open here", GREY)
+        } else {
+            let name: str = t.fit(.Text, 15, st.class, 160.0)
+            let at: f32 = c.write(mut t, .Text, 15, fx, BASE, name, GREY) + 9.0
+            let title: str = t.fit(.Bold, 15, st.title, z.r.right().to_f32() - at)
+            let _ = c.write(mut t, .Bold, 15, at, BASE, title, BONE)
+        }
+        .Clock => {
+            let _ = c.title(mut t, 38, fx + 4.0, 30, st.clock, WHITE)
+            let _ = c.write(mut t, .Text, 15, fx + 4.0 + z.arg.to_f32() + 12.0, BASE, st.date, GREY)
+        }
+        .Cpu => draw_meter(mut c, mut t, z, "CPU", st.cpu, 90)
+        .Memory => draw_meter(mut c, mut t, z, "Memory", st.memory, 95)
+        .Swap => draw_meter(mut c, mut t, z, "Swap", st.swap, 95)
+        .Bell => {
+            c.mark(mut t, ICON_BELL, 20, x + 4, 9, if st.unread > 0 { RED } else { ink })
+            if st.quiet { strike(mut c, x, 10) }
+            if st.unread > 0 { let _ = c.write(mut t, .Bold, 15, fx + 27.0, BASE, "${st.unread}", BONE) }
+        }
+        .Speaker => level_vessel(mut c, mut t, ICON_SPEAKER, x, st.out, ink)
+        .Mic => level_vessel(mut c, mut t, ICON_MIC, x, st.mic, ink)
+        .Light => c.vessel(mut t, ICON_SUN, 20, x + 4, 9, st.light.to_f32() / 100.0, ink)
+        .Wifi => if st.wired {
+            c.mark(mut t, ICON_WIRE, 18, x + 5, 10, RED)
+        } else {
+            c.vessel(mut t, ICON_WIFI, 20, x + 4, 9, if st.wifi.is_empty() { 0.0 } else { 0.2 + st.wifi_strength.to_f32() / 125.0 }, ink)
+            if !st.wifi_on { strike(mut c, x, 10) }
+        }
+        .Bluetooth => {
+            c.mark(mut t, ICON_BLUETOOTH, 18, x + 5, 10, if st.bt_on && !st.bt.is_empty() { RED } else { ink })
+            if !st.bt_on { strike(mut c, x, 10) }
+        }
+        .Battery => {
+            let b: Battery = st.battery
+            let low: bool = b.charge == .Draining && b.percent <= 20
+            c.vessel(mut t, ICON_BATTERY, 22, x - 2, 8, b.percent.to_f32() / 100.0, ink)
+            if b.charge != .Draining { c.mark(mut t, ICON_BOLT, 11, x + 4, 13, WHITE) }
+            number(mut c, mut t, fx + 23.0, BASE, "${b.percent}%", low)
+        }
+        .Component => if all.get_view(z.arg.to_u64()) is .Some(a) {
+            let tone: u32 = if a.lit { WHITE } else if hover == .Component && hover_arg == z.arg { BONE } else { 0x6a675f }
+            if a.now.level is .Some(v) { c.vessel(mut t, a.now.icon, 20, x + 4, 9, v.to_f32() / 1000.0, tone) } else if a.now.icon != 0 { c.mark(mut t, a.now.icon, 18, x + 5, 10, if a.now.on { RED } else { tone }) }
+            if z.r.w > 28 { c.write_fit(mut t, .Bold, 15, fx + 28.0, BASE, a.now.text, (z.r.w - 33).to_f32(), if a.now.on { BONE } else { GREY }) }
+        }
+        .Layout => { let _ = c.write(mut t, .Text, 15, fx, BASE, st.layout, GREY) }
+        _ => {}
+    }
+}
+
+/// The stroke through something that is off.
+pub fn strike(mut c: Canvas, x: i32, y: i32) {
+    let (x0, y0): (f32, f32) = (x.to_f32() + 5.0, y.to_f32() + 19.0)
+    c.cut(x0, y0, x0 + 19.0, y0 - 19.0, 5.0, 4.0, VOID)
+    c.cut(x0, y0, x0 + 19.0, y0 - 19.0, 2.2, 1.4, BONE)
+}
+
+priv fn level_vessel(mut c: Canvas, mut t: Type, icon: u32, x: i32, l: Level, ink: u32) needs { std.os.Libc } {
+    c.vessel(mut t, icon, 20, x + 4, 9, if l.muted { 0.0 } else { l.percent().to_f32() / 100.0 }, ink)
+    if l.muted { strike(mut c, x, 10) }
+}
+
+/// A figure. When it is bad news it turns inside out: black, on a smear of red.
+priv fn number(mut c: Canvas, mut t: Type, x: f32, y: i32, s: str, bad: bool) needs { std.os.Libc } {
+    if bad {
+        let w: i32 = t.measure(.Bold, 15, s).ceil().to_i32()
+        c.fill(rect(x.to_i32() - 2, y - 14, w + 4, 17), RED)
+    }
+    let _ = c.write(mut t, .Bold, 15, x, y, s, if bad { 0x000000 } else { BONE })
+}
+
+priv fn draw_meter(mut c: Canvas, mut t: Type, z: Zone, name: str, v: u32, warn: u32) needs { std.os.Libc } {
+    let at: f32 = c.write(mut t, .Text, 14, z.r.x.to_f32(), BASE - 1, name, GREY) + 7.0
+    number(mut c, mut t, at, BASE - 1, "${v}%", v >= warn)
+    c.gutter(rect(z.r.x, BASE + 5, z.r.w, 4), v.to_f32() / 100.0, false, false)
+}
+
+/// The bar with nothing on it, for checking one way of painting it against another.
+priv fn bare(w: i32, r: Rect, runs: [Drip]) -> Vec<u32> {
+    let c: Canvas = Canvas.new()
+    c.aim(r)
+    c.tape(rect(0, 0, w, BAR_H))
+    c.teeth(rect(0, 0, w, BAR_H + BAR_DRIP), BAR_H, 1, 0, JAW_SEED, TEETH)
+    for d in runs { c.drool(BAR_H, d) }
+    let out: Vec<u32> = []
+    for i in 0..(r.w * r.h).to_u64() { out.push(c.px[i]) }
+    out
+}
+
+test "a string painted again leaves no seam" {
+    let w: i32 = 120
+    let all: Rect = rect(0, 0, w, BAR_H + BAR_DRIP)
+    for (was, now) in [(3.0f32, 8.0f32), (8.0f32, 3.0f32), (5.0f32, 6.0f32)] {
+        let d: Drip = Drip { x: 60.5, r: 2.0, len: now, hot: 1.0 }
+        let old: Vec<u32> = bare(w, all, [Drip { x: 60.5, r: 2.0, len: was, hot: 0.0 }])
+        let want: Vec<u32> = bare(w, all, [d])
+        let z: Rect = drip_zone(d)
+        let part: Vec<u32> = bare(w, z, [d])
+        for y in 0..z.h { for x in 0..z.w { old[((z.y + y) * w + z.x + x).to_u64()] = part[(y * z.w + x).to_u64()] } }
+        let off: u64 = 0
+        for i in 0..want.len() { if old[i] != want[i] { off += 1 } }
+        assert off == 0
+    }
+}

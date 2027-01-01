@@ -1,0 +1,356 @@
+/// Bluetooth: what is near, pairing with it, and connecting to what is paired. BlueZ does the work
+/// and asks back through an agent when a person has to agree to something.
+namespace marrow
+
+priv const BLUEZ: str = "org.bluez"
+priv const AGENT: str = "/marrow/agent"
+
+pub struct Gadget {
+    pub path: str
+    pub name: str
+    pub icon: u32
+    pub paired: bool
+    pub connected: bool
+    /// Percent left, or 101 when it does not say.
+    pub charge: u32
+}
+
+/// What a device being paired wants to know.
+@derive(Copy, Eq)
+pub enum Question {
+    None
+    /// Do both show the same number?
+    Match
+    /// May it connect at all?
+    Allow
+    /// A code from the device or its manual, as text or as a number.
+    Pin
+    Passkey
+    /// Nothing to answer: type this on the device.
+    Show
+}
+
+pub struct Blue {
+    pub open: bool
+    adapter: str
+    pub gadgets: Vec<Gadget>
+    pub looking: bool
+    /// The device something is being done with, and what.
+    pub busy: str
+    pub doing: str
+    pub said: str
+    pub said_of: str
+    pub question: Question
+    pub about: str
+    pub code: str
+    from: str
+    serial: u32
+    agent: bool
+    pub due: u64
+    asked: u64
+    /// When to switch the radio on again, because the kernel had it blocked.
+    pub power_at: u64
+}
+
+pub fn Blue.new() -> Blue {
+    Blue {
+        open: false, adapter: "", gadgets: [], looking: false, busy: "", doing: "", said: "", said_of: "", question: .None, about: "", code: ""
+        from: "", serial: 0, agent: false, due: 0, asked: 0, power_at: 0
+    }
+}
+
+/// Whether there is a radio at all.
+pub fn Blue.exists(bl: Blue) -> bool { !bl.adapter.is_empty() }
+
+/// The name of whatever is asking.
+pub fn Blue.who(bl: Blue) -> str {
+    if bl.find(bl.about) is .Some(i) { bl.gadgets[i].name.clone() } else { "A device" }
+}
+
+pub fn Blue.find(bl: Blue, path: str) -> Option<u64> {
+    for i in 0..bl.gadgets.len() { if bl.gadgets[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn Blue.soon(mut bl: Blue, now: u64) {
+    if bl.due != 0 { return }
+    let at: u64 = bl.asked + 700_000_000
+    bl.due = if at > now + 100_000_000 { at } else { now + 100_000_000 }
+}
+
+/// The icon for what BlueZ calls a device.
+pub fn gadget_icon(kind: str) -> u32 {
+    if kind.starts_with("audio-head") { return ICON_HEADPHONES }
+    if kind.starts_with("audio") { return ICON_SPEAKER }
+    match kind {
+        "input-keyboard" => ICON_KEYS
+        "input-mouse" | "input-tablet" => ICON_MOUSE
+        "phone" => ICON_PHONE
+        _ => ICON_BLUETOOTH
+    }
+}
+
+pub fn Services.look_at_blue(mut s: Services, mut bl: Blue, now: u64) needs { Os } {
+    bl.due = 0
+    bl.asked = now
+    s.system.call(BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", "", [], .Bluetooth)
+}
+
+pub fn Services.open_blue(mut s: Services, mut bl: Blue, now: u64) needs { Os } {
+    if bl.open { return }
+    bl.open = true
+    bl.said = ""
+    if !bl.agent {
+        bl.agent = true
+        let a: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_text(mut a, AGENT)
+        put_text(mut a, "KeyboardDisplay")
+        s.system.call(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os", a.view_of(), .Nothing)
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        put_text(mut d, AGENT)
+        s.system.call(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", "o", d.view_of(), .Nothing)
+    }
+    s.look_at_blue(mut bl, now)
+}
+
+pub fn Services.close_blue(mut s: Services, mut bl: Blue) needs { Os } {
+    if !bl.open { return }
+    bl.open = false
+    // Nobody is left to answer.
+    s.reply_blue(mut bl, false, "")
+    s.search_blue(mut bl, false)
+    bl.gadgets = []
+    if bl.busy.is_empty() { s.drop_agent(mut bl) }
+}
+
+priv fn Services.drop_agent(mut s: Services, mut bl: Blue) needs { Os } {
+    if !bl.agent { return }
+    bl.agent = false
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, AGENT)
+    s.system.call(BLUEZ, "/org/bluez", "org.bluez.AgentManager1", "UnregisterAgent", "o", a.view_of(), .Nothing)
+}
+
+priv fn Services.search_blue(mut s: Services, mut bl: Blue, on: bool) needs { Os } {
+    if bl.looking == on || bl.adapter.is_empty() { return }
+    bl.looking = on
+    s.system.call(BLUEZ, bl.adapter, "org.bluez.Adapter1", if on { "StartDiscovery" } else { "StopDiscovery" }, "", [], .Nothing)
+}
+
+/// Every BlueZ object: the first adapter says whether it is on, the rest are devices.
+pub fn Services.take_bluetooth(mut s: Services, mut bl: Blue, b: [u8], mut st: State) needs { Os } {
+    let w: Walk = Walk.new()
+    let adapter: str = ""
+    let on: bool = false
+    let name: str = ""
+    let found: Vec<Gadget> = []
+    let end: u64 = w.array(b, 8)
+    while w.at < end && !w.bad {
+        w.align(8)
+        let path: str = w.text(b)
+        let g: Gadget = Gadget { path: path.clone(), name: "", icon: 0, paired: false, connected: false, charge: 101 }
+        let inner: u64 = w.array(b, 8)
+        while w.at < inner && !w.bad {
+            w.align(8)
+            match w.text(b) {
+                "org.bluez.Adapter1" => {
+                    let p: Vec<Value> = w.pick(b, ["Powered"])
+                    if adapter.is_empty() {
+                        adapter = path.clone()
+                        on = p[0].num == 1
+                    }
+                }
+                "org.bluez.Device1" => {
+                    let p: Vec<Value> = w.pick(b, ["Name", "Alias", "Icon", "Paired", "Connected", "RSSI"])
+                    g.icon = gadget_icon(p[2].text)
+                    g.paired = p[3].num == 1
+                    g.connected = p[4].num == 1
+                    // Strangers that do not say their name, or are only remembered, would be noise.
+                    if g.paired || g.connected || (!p[0].text.is_empty() && p[5].num != 0) { g.name = one_line(if p[1].text.is_empty() { p[0].text } else { p[1].text }) }
+                }
+                "org.bluez.Battery1" => { g.charge = w.pick(b, ["Percentage"])[0].num.to_u32() }
+                _ => w.skip(b, "a{sv}")
+            }
+        }
+        if g.connected && name.is_empty() { name = g.name.clone() }
+        if !g.name.is_empty() { found.push(move g) }
+    }
+    bl.adapter = adapter
+    st.bt_on = on
+    st.bt = if on { name } else { "" }
+    if !on { bl.looking = false }
+    if !bl.open { return }
+    bl.settle(move found)
+    if on && bl.busy.is_empty() { s.search_blue(mut bl, true) }
+}
+
+/// Paired devices first; within that, whoever was listed before stays where they were.
+priv fn Blue.settle(mut bl: Blue, move found: Vec<Gadget>) {
+    let out: Vec<Gadget> = []
+    for paired in [true, false] {
+        for o in bl.gadgets { for g in found { if g.path == o.path && g.paired == paired { out.push(Gadget { path: g.path.clone(), name: g.name.clone(), icon: g.icon, paired, connected: g.connected, charge: g.charge }) } } }
+        for g in found {
+            let old: bool = false
+            for o in bl.gadgets { if o.path == g.path { old = true } }
+            if !old && g.paired == paired { out.push(Gadget { path: g.path.clone(), name: g.name.clone(), icon: g.icon, paired, connected: g.connected, charge: g.charge }) }
+        }
+    }
+    bl.gadgets = move out
+}
+
+priv fn Services.ask_gadget(mut s: Services, mut bl: Blue, path: str, member: str, doing: str, why: Ask) needs { Os } {
+    bl.busy = path.clone()
+    bl.doing = doing.clone()
+    bl.said = ""
+    // A radio that is listening for strangers is slow to reach a friend.
+    s.search_blue(mut bl, false)
+    s.system.call(BLUEZ, path, "org.bluez.Device1", member, "", [], why, path)
+}
+
+pub fn Services.pair(mut s: Services, mut bl: Blue, path: str) needs { Os } { s.ask_gadget(mut bl, path, "Pair", "Pairing", .Paired) }
+pub fn Services.link(mut s: Services, mut bl: Blue, path: str) needs { Os } { s.ask_gadget(mut bl, path, "Connect", "Connecting", .Linked) }
+pub fn Services.unlink(mut s: Services, mut bl: Blue, path: str) needs { Os } { s.ask_gadget(mut bl, path, "Disconnect", "Disconnecting", .Unlinked) }
+
+pub fn Services.forget_gadget(mut s: Services, mut bl: Blue, path: str, now: u64) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, path)
+    s.system.call(BLUEZ, bl.adapter, "org.bluez.Adapter1", "RemoveDevice", "o", a.view_of(), .Nothing)
+    bl.soon(now)
+}
+
+/// Gives up on the pairing that is running.
+pub fn Services.cancel_pairing(mut s: Services, mut bl: Blue) needs { Os } {
+    if bl.question is .None | .Show { s.system.call(BLUEZ, bl.busy, "org.bluez.Device1", "CancelPairing", "", [], .Nothing) } else { s.reply_blue(mut bl, false, "") }
+    bl.question = .None
+}
+
+/// Pairing, connecting or disconnecting came to an end; `error` is empty when it worked.
+pub fn Services.take_gadget(mut s: Services, mut bl: Blue, why: Ask, path: str, error: str, now: u64) needs { Os } {
+    bl.question = .None
+    let ok: bool = error.is_empty() || (why == .Paired && error.ends_with("AlreadyExists")) || (why == .Linked && error.ends_with("AlreadyConnected"))
+    if ok && why == .Paired {
+        // Trusted devices may come back by themselves; that is what pairing is for.
+        s.system.set(BLUEZ, path, "org.bluez.Device1", "Trusted", "b", "1")
+        s.link(mut bl, path)
+        bl.soon(now)
+        return
+    }
+    bl.busy = ""
+    bl.doing = ""
+    if !ok {
+        bl.said = blue_trouble(why, error)
+        bl.said_of = path.clone()
+    }
+    if !bl.open { s.drop_agent(mut bl) }
+    bl.soon(now)
+}
+
+priv fn blue_trouble(why: Ask, error: str) -> str {
+    if error.ends_with("AuthenticationCanceled") || error.ends_with("AuthenticationRejected") { return "Pairing was cancelled." }
+    if error.ends_with("AuthenticationFailed") { return "The code did not match. Put the device in pairing mode and try again." }
+    if error.ends_with("AuthenticationTimeout") { return "The device did not answer in time. Put it in pairing mode and try again." }
+    if error.ends_with("NotReady") { return "Bluetooth is still starting. Try again in a moment." }
+    match why {
+        .Paired => "Could not pair. Put the device in pairing mode, close by, and try again."
+        .Linked => "Could not connect. Make sure it is switched on and close by."
+        _ => "Could not disconnect. Try again in a moment."
+    }
+}
+
+/// Switches the radio. The kernel may hold it blocked, in which case BlueZ cannot do it alone.
+pub fn Services.set_bluetooth(mut s: Services, mut bl: Blue, on: bool, rfkill: str) needs { Os } {
+    if on { unblock(rfkill) }
+    s.power_blue(mut bl, on, "first")
+}
+
+pub fn Services.power_blue(mut s: Services, mut bl: Blue, on: bool, about: str) needs { Os } {
+    bl.power_at = 0
+    if bl.adapter.is_empty() { return }
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, "org.bluez.Adapter1")
+    put_text(mut a, "Powered")
+    put_sig(mut a, "b")
+    put_u32(mut a, if on { 1 } else { 0 })
+    s.system.call(BLUEZ, bl.adapter, "org.freedesktop.DBus.Properties", "Set", "ssv", a.view_of(), .Radio, if on { about } else { "off" })
+}
+
+/// Just after the block is lifted the adapter is not ready; it gets a second chance.
+pub fn Blue.take_radio(mut bl: Blue, about: str, failed: bool, now: u64) {
+    if !failed || about == "off" { return }
+    if about == "first" { bl.power_at = now + 800_000_000 } else {
+        bl.said = "Bluetooth did not switch on. A hardware switch or airplane mode may be blocking it."
+        bl.said_of = ""
+    }
+}
+
+/// `struct rfkill_event`: every Bluetooth radio, soft block off.
+priv fn unblock(path: str) needs { Os } {
+    let fd: i32 = Os.open("$path\0", 0x80001, 0) ?? return
+    let _ = try Os.write(fd, [0, 0, 0, 0, 2, 3, 0, 0])
+    let _ = Os.close(fd)
+}
+
+/// BlueZ calls the agent. Questions wait for the person; everything else is answered at once.
+pub fn Services.agent_called(mut s: Services, mut bl: Blue, m: Message) needs { Os } {
+    let w: Walk = Walk.new()
+    let q: Question = match m.member {
+        "RequestConfirmation" => .Match
+        "RequestAuthorization" | "AuthorizeService" => .Allow
+        "RequestPinCode" => .Pin
+        "RequestPasskey" => .Passkey
+        "DisplayPasskey" | "DisplayPinCode" => .Show
+        "Release" | "Cancel" => {
+            bl.question = .None
+            s.system.answer(m, "", [])
+            return
+        }
+        _ => {
+            s.system.refuse(m.sender, m.serial, "org.freedesktop.DBus.Error.UnknownMethod", "marrow's agent cannot do that")
+            return
+        }
+    }
+    bl.question = q
+    bl.about = w.text(m.body)
+    bl.code = match m.member {
+        "RequestConfirmation" | "DisplayPasskey" => six(w.u32(m.body))
+        "DisplayPinCode" => w.text(m.body)
+        _ => ""
+    }
+    bl.from = m.sender.clone()
+    bl.serial = m.serial
+    if q == .Show { s.system.answer(m, "", []) }
+}
+
+priv fn six(n: u32) -> str {
+    let s: str = "${1000000 + n % 1000000}"
+    s[1..].clone()
+}
+
+/// Answers the question that is open. `code` is what was typed, where something was.
+pub fn Services.reply_blue(mut s: Services, mut bl: Blue, yes: bool, code: str) needs { Os } {
+    let q: Question = bl.question
+    bl.question = .None
+    if q == .None || q == .Show { return }
+    if !yes {
+        s.system.refuse(bl.from, bl.serial, "org.bluez.Error.Rejected", "declined")
+        return
+    }
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    match q {
+        .Pin => { put_text(mut a, code); s.system.answer_to(bl.from, bl.serial, "s", a.view_of()) }
+        .Passkey => { put_u32(mut a, digits(code)); s.system.answer_to(bl.from, bl.serial, "u", a.view_of()) }
+        _ => s.system.answer_to(bl.from, bl.serial, "", [])
+    }
+}
+
+test "codes keep their leading zeros" { assert six(7) == "000007" && six(123456) == "123456" }
+
+test "a paired device stays above strangers and keeps its place" {
+    let g: fn(str) -> Gadget = { p => Gadget { path: p.clone(), name: p.clone(), icon: 0, paired: p.starts_with("p"), connected: false, charge: 101 } }
+    let bl: Blue = Blue.new()
+    bl.settle([g("a"), g("p1"), g("b")])
+    bl.settle([g("c"), g("b"), g("p2"), g("a"), g("p1")])
+    let s: str = ""
+    for d in bl.gadgets { s.push(d.path) }
+    assert s == "p1p2abc"
+}

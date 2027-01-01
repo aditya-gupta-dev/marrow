@@ -1,0 +1,454 @@
+/// Wi-Fi: what is in the air, what this machine already knows, and joining, leaving and forgetting
+/// networks. NetworkManager does the work; this keeps the picture the panel shows.
+namespace marrow
+
+priv const NM: str = "org.freedesktop.NetworkManager"
+priv const NM_PATH: str = "/org/freedesktop/NetworkManager"
+priv const NM_SETTINGS: str = "org.freedesktop.NetworkManager.Settings"
+priv const AIR_NEWS: str = "type='signal',sender='org.freedesktop.NetworkManager',path_namespace='/org/freedesktop/NetworkManager'"
+
+/// What a network wants before it lets anyone in.
+@derive(Copy, Eq)
+pub enum Lock { Open, Owe, Password, Sae, Wep, Office }
+
+pub struct Net {
+    pub ssid: str
+    /// The strongest access point that carries it.
+    pub ap: str
+    pub strength: u32
+    pub lock: Lock
+    pub known: bool
+    pub here: bool
+}
+
+priv struct Profile {
+    ssid: str
+    path: str
+    used: u64
+}
+
+pub struct Wifi {
+    /// The panel shows the list, so it is kept fresh.
+    pub open: bool
+    pub dev: str
+    /// NetworkManager has answered at least once, and did not the last time.
+    pub heard: bool
+    pub gone: bool
+    pub nets: Vec<Net>
+    profiles: Vec<Profile>
+    /// How many profiles have not answered yet. Until they all have, the list may still be sorted.
+    pending: u32
+    /// The network being joined, the profile made for it, and the old one that would replace.
+    pub trying: str
+    fresh: str
+    stale: str
+    /// What went wrong last, and with which network.
+    pub said: str
+    pub said_of: str
+    /// When to look again, and when to scan again; 0 is never.
+    pub due: u64
+    asked: u64
+    pub scan_at: u64
+}
+
+pub fn Wifi.new() -> Wifi {
+    Wifi { open: false, dev: "", heard: false, gone: false, nets: [], profiles: [], pending: 0, trying: "", fresh: "", stale: "", said: "", said_of: "", due: 0, asked: 0, scan_at: 0 }
+}
+
+/// The lock on an access point, from the flags it announces.
+pub fn lock_of(privacy: bool, wpa: u32, rsn: u32) -> Lock {
+    let k: u32 = wpa | rsn
+    if k & 0x100 != 0 { return .Password }
+    if k & 0x400 != 0 { return .Sae }
+    if k & 0x200 != 0 { return .Office }
+    if rsn & 0x1800 != 0 { return .Owe }
+    if privacy { .Wep } else { .Open }
+}
+
+pub fn Lock.wants_password(l: Lock) -> bool { l == .Password || l == .Sae }
+pub fn Lock.unsupported(l: Lock) -> bool { l == .Wep || l == .Office }
+
+/// Takes in a new look at the air. The order on screen holds still while someone may be about to
+/// click: what was there stays where it was, and what is new goes below.
+pub fn Wifi.settle(mut wf: Wifi, move found: Vec<Net>) {
+    if wf.nets.is_empty() || wf.pending > 0 {
+        wf.nets = move found
+        wf.sort()
+        return
+    }
+    let out: Vec<Net> = []
+    for o in wf.nets { for n in found { if n.ssid == o.ssid { out.push(Net { ssid: n.ssid.clone(), ap: n.ap.clone(), strength: n.strength, lock: n.lock, known: n.known, here: n.here }) } } }
+    for n in move found {
+        let old: bool = false
+        for o in out { if o.ssid == n.ssid { old = true } }
+        if !old { out.push(move n) }
+    }
+    wf.nets = move out
+}
+
+/// Connected, then known, then strongest. The list is short, so a plain insertion sort.
+priv fn Wifi.sort(mut wf: Wifi) {
+    for i in 1..wf.nets.len() {
+        let j: u64 = i
+        while j > 0 && rank(wf.nets[j]) > rank(wf.nets[j - 1]) {
+            wf.nets.swap(j, j - 1)
+            j -= 1
+        }
+    }
+}
+
+priv fn rank(n: Net) -> u32 { n.strength + (if n.here { 1000 } else { 0 }) + (if n.known { 500 } else { 0 }) }
+
+pub fn Wifi.find(wf: Wifi, ssid: str) -> Option<u64> {
+    for i in 0..wf.nets.len() { if wf.nets[i].ssid == ssid { return .Some(i) } }
+    .None
+}
+
+priv fn Wifi.profile_for(wf: Wifi, ssid: str) -> str {
+    let best: str = ""
+    let used: u64 = 0
+    for p in wf.profiles {
+        if p.ssid == ssid && (best.is_empty() || p.used > used) {
+            best = p.path.clone()
+            used = p.used
+        }
+    }
+    best
+}
+
+priv fn Wifi.fail(mut wf: Wifi, ssid: str, why: str) {
+    wf.said = why.clone()
+    wf.said_of = ssid.clone()
+}
+
+/// Every radio a second apart at most, however many signals say that something moved.
+pub fn Wifi.soon(mut wf: Wifi, now: u64) {
+    if !wf.open || wf.due != 0 { return }
+    let at: u64 = wf.asked + 1_000_000_000
+    wf.due = if at > now + 120_000_000 { at } else { now + 120_000_000 }
+}
+
+pub fn Services.open_wifi(mut s: Services, mut wf: Wifi, now: u64) needs { Os } {
+    if wf.open { return }
+    wf.open = true
+    wf.said = ""
+    // One stands for the list itself, until it says how many there are.
+    wf.pending = 1
+    s.system.watch(AIR_NEWS)
+    s.look_at_air(mut wf, now)
+    s.list_profiles(mut wf)
+    s.scan(mut wf, now)
+}
+
+pub fn Services.close_wifi(mut s: Services, mut wf: Wifi) needs { Os } {
+    if !wf.open { return }
+    wf.open = false
+    wf.due = 0
+    wf.scan_at = 0
+    wf.nets = []
+    s.system.unwatch(AIR_NEWS)
+}
+
+pub fn Services.look_at_air(mut s: Services, mut wf: Wifi, now: u64) needs { Os } {
+    wf.due = 0
+    wf.asked = now
+    s.system.call(NM, "/org/freedesktop", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", "", [], .Air)
+}
+
+pub fn Services.scan(mut s: Services, mut wf: Wifi, now: u64) needs { Os } {
+    wf.scan_at = now + 15_000_000_000
+    if wf.dev.is_empty() { return }
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = open_array(mut a, 8)
+    close_array(mut a, at, 8)
+    s.system.call(NM, wf.dev, "org.freedesktop.NetworkManager.Device.Wireless", "RequestScan", "a{sv}", a.view_of(), .Nothing)
+}
+
+priv fn Services.list_profiles(mut s: Services, mut wf: Wifi) needs { Os } {
+    wf.profiles = []
+    s.system.call(NM, "/org/freedesktop/NetworkManager/Settings", NM_SETTINGS, "ListConnections", "", [], .Saved)
+}
+
+/// Every NetworkManager object at once: the Wi-Fi device and the access points it hears.
+pub fn Services.take_air(mut s: Services, mut wf: Wifi, b: [u8], now: u64) needs { Os } {
+    let w: Walk = Walk.new()
+    let found: Vec<Net> = []
+    let dev: str = ""
+    let here: str = ""
+    let end: u64 = w.array(b, 8)
+    while w.at < end && !w.bad {
+        w.align(8)
+        let path: str = w.text(b)
+        let inner: u64 = w.array(b, 8)
+        while w.at < inner && !w.bad {
+            w.align(8)
+            let iface: str = w.text(b)
+            if iface == "org.freedesktop.NetworkManager.Device.Wireless" && dev.is_empty() {
+                let p: Vec<Value> = w.pick(b, ["ActiveAccessPoint"])
+                dev = path.clone()
+                here = p[0].text.clone()
+            } else if iface == "org.freedesktop.NetworkManager.AccessPoint" {
+                let p: Vec<Value> = w.pick(b, ["Ssid", "Strength", "Flags", "WpaFlags", "RsnFlags"])
+                let ssid: str = one_line(p[0].text)
+                // A hidden network has no name to choose it by.
+                if ssid.is_empty() { continue }
+                let n: Net = Net { ssid, ap: path.clone(), strength: p[1].num.to_u32(), lock: lock_of(p[2].num & 1 == 1, p[3].num.to_u32(), p[4].num.to_u32()), known: false, here: false }
+                let twin: bool = false
+                for i in 0..found.len() {
+                    if found[i].ssid != n.ssid { continue }
+                    twin = true
+                    if n.strength > found[i].strength {
+                        found[i].strength = n.strength
+                        found[i].ap = n.ap.clone()
+                    }
+                }
+                if !twin { found.push(move n) }
+            } else { w.skip(b, "a{sv}") }
+        }
+    }
+    let heard: str = ssid_at(b, here)
+    for i in 0..found.len() {
+        found[i].here = !heard.is_empty() && found[i].ssid == heard
+        found[i].known = !wf.profile_for(found[i].ssid).is_empty()
+    }
+    let first: bool = wf.dev.is_empty() && !dev.is_empty()
+    wf.dev = dev
+    wf.heard = true
+    if wf.gone {
+        wf.gone = false
+        s.ask_network()
+    }
+    if !wf.open { return }
+    wf.settle(move found)
+    // The first scan could not be asked for before it was known whom to ask.
+    if first { s.scan(mut wf, now) }
+}
+
+/// The name of the access point at `want`, which may be listed before the device that uses it.
+priv fn ssid_at(b: [u8], want: str) -> str {
+    if want.len() < 2 { return "" }
+    let w: Walk = Walk.new()
+    let end: u64 = w.array(b, 8)
+    while w.at < end && !w.bad {
+        w.align(8)
+        let path: str = w.text(b)
+        if path != want {
+            w.skip(b, "a{sa{sv}}")
+            continue
+        }
+        let inner: u64 = w.array(b, 8)
+        while w.at < inner && !w.bad {
+            w.align(8)
+            if w.text(b) == "org.freedesktop.NetworkManager.AccessPoint" { return one_line(w.pick(b, ["Ssid"])[0].text) }
+            w.skip(b, "a{sv}")
+        }
+    }
+    ""
+}
+
+pub fn Services.take_profiles(mut s: Services, mut wf: Wifi, b: [u8]) needs { Os } {
+    let fresh: bool = wf.pending == 1
+    wf.pending = 0
+    let w: Walk = Walk.new()
+    let end: u64 = w.array(b, 4)
+    while w.at < end && !w.bad {
+        let path: str = w.text(b)
+        if fresh { wf.pending += 1 }
+        s.system.call(NM, path, "org.freedesktop.NetworkManager.Settings.Connection", "GetSettings", "", [], .Settings, path)
+    }
+}
+
+/// One saved connection: only a Wi-Fi one has a network name.
+pub fn Wifi.take_settings(mut wf: Wifi, path: str, b: [u8]) {
+    let w: Walk = Walk.new()
+    let p: Profile = Profile { ssid: "", path: path.clone(), used: 0 }
+    let end: u64 = w.array(b, 8)
+    while w.at < end && !w.bad {
+        w.align(8)
+        match w.text(b) {
+            "802-11-wireless" => { p.ssid = one_line(w.pick(b, ["ssid"])[0].text) }
+            "connection" => { p.used = w.pick(b, ["timestamp"])[0].num }
+            _ => w.skip(b, "a{sv}")
+        }
+    }
+    for i in 0..wf.nets.len() { if wf.nets[i].ssid == p.ssid { wf.nets[i].known = true } }
+    if wf.pending > 0 {
+        wf.pending -= 1
+        if wf.pending == 0 { wf.sort() }
+    }
+    if p.ssid.is_empty() { return }
+    for i in 0..wf.profiles.len() {
+        if wf.profiles[i].path == path {
+            wf.profiles[i] = move p
+            return
+        }
+    }
+    wf.profiles.push(move p)
+}
+
+/// Joins the network in row `at`. `password` is only used when it is not empty: a known network
+/// has its own.
+pub fn Services.join(mut s: Services, mut wf: Wifi, at: u64, password: str) needs { Os } {
+    if at >= wf.nets.len() || wf.dev.is_empty() { return }
+    let ssid: str = wf.nets[at].ssid.clone()
+    let ap: str = wf.nets[at].ap.clone()
+    let lock: Lock = wf.nets[at].lock
+    let old: str = wf.profile_for(ssid)
+    wf.said = ""
+    wf.trying = ssid.clone()
+    wf.fresh = ""
+    wf.stale = ""
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !old.is_empty() && password.is_empty() {
+        put_text(mut a, old)
+        put_text(mut a, wf.dev)
+        put_text(mut a, ap)
+        s.system.call(NM, NM_PATH, NM, "ActivateConnection", "ooo", a.view_of(), .Activated, ssid)
+        return
+    }
+    // The old profile goes only once the new password has proved itself.
+    wf.stale = old
+    let all: u64 = open_array(mut a, 8)
+    let key: str = match lock { .Password => "wpa-psk", .Sae => "sae", .Owe => "owe", _ => "" }
+    if !key.is_empty() {
+        pad(mut a, 8)
+        put_text(mut a, "802-11-wireless-security")
+        let one: u64 = open_array(mut a, 8)
+        put_text(mut a, "key-mgmt")
+        put_sig(mut a, "s")
+        put_text(mut a, key)
+        if lock.wants_password() {
+            pad(mut a, 8)
+            put_text(mut a, "psk")
+            put_sig(mut a, "s")
+            put_text(mut a, password)
+        }
+        close_array(mut a, one, 8)
+    }
+    close_array(mut a, all, 8)
+    put_text(mut a, wf.dev)
+    put_text(mut a, ap)
+    s.system.call(NM, NM_PATH, NM, "AddAndActivateConnection", "a{sa{sv}}oo", a.view_of(), .Joined, ssid)
+}
+
+/// The profile made for the attempt that is running, so that a wrong password leaves none behind.
+pub fn Services.take_joined(mut s: Services, mut wf: Wifi, ssid: str, b: [u8]) needs { Os } {
+    let w: Walk = Walk.new()
+    let path: str = w.text(b)
+    if wf.trying == ssid { wf.fresh = path } else { s.drop_profile(path) }
+}
+
+/// NetworkManager would not even start.
+pub fn Services.join_refused(mut s: Services, mut wf: Wifi, ssid: str, error: str, why: str) needs { Os } {
+    if wf.trying != ssid { return }
+    wf.trying = ""
+    wf.stale = ""
+    wf.fail(ssid, if error.ends_with("NotAuthorized") || error.ends_with("PermissionDenied") { "You are not allowed to change networks on this computer." } else if error.ends_with("InvalidProperty") || error.ends_with("ConnectionInvalid") { "That password cannot be right: it has to be 8 to 63 letters." } else { "NetworkManager refused: $why" })
+    s.list_profiles(mut wf)
+}
+
+/// The Wi-Fi device moved on: the only sign of whether joining worked. Answers whether an attempt
+/// just failed.
+pub fn Services.device_moved(mut s: Services, mut wf: Wifi, path: str, state: u32, reason: u32, now: u64) -> bool needs { Os } {
+    if path != wf.dev { return false }
+    wf.soon(now)
+    if wf.trying.is_empty() { return false }
+    if state == 100 {
+        if !wf.stale.is_empty() && !wf.fresh.is_empty() { s.drop_profile(wf.stale) }
+        wf.trying = ""
+        wf.fresh = ""
+        wf.stale = ""
+        if wf.open { s.list_profiles(mut wf) }
+        return false
+    }
+    if state != 120 { return false }
+    let ssid: str = std.mem.take(mut wf.trying)
+    wf.fail(ssid, trouble(reason))
+    if !wf.fresh.is_empty() { s.drop_profile(wf.fresh) }
+    wf.fresh = ""
+    wf.stale = ""
+    if wf.open { s.list_profiles(mut wf) }
+    true
+}
+
+/// NetworkManager's numbers for why a device gave up.
+priv fn trouble(reason: u32) -> str {
+    match reason {
+        7 | 8 | 9 | 10 | 11 => "The password was not accepted. Check it and try again."
+        5 | 15 | 16 | 17 | 18 => "Joined, but it gave this computer no address. Restart the router, or try again."
+        53 => "It went out of range. Move closer and try again."
+        _ => "It could not be joined. Try again in a moment."
+    }
+}
+
+priv fn Services.drop_profile(mut s: Services, path: str) needs { Os } {
+    s.system.call(NM, path, "org.freedesktop.NetworkManager.Settings.Connection", "Delete", "", [], .Parted)
+}
+
+pub fn Services.leave(mut s: Services, mut wf: Wifi) needs { Os } {
+    wf.trying = ""
+    s.system.call(NM, wf.dev, "org.freedesktop.NetworkManager.Device", "Disconnect", "", [], .Parted)
+}
+
+pub fn Services.forget_net(mut s: Services, mut wf: Wifi, at: u64) needs { Os } {
+    if at >= wf.nets.len() { return }
+    wf.nets[at].known = false
+    for p in wf.profiles { if p.ssid == wf.nets[at].ssid { s.system.call(NM, p.path, "org.freedesktop.NetworkManager.Settings.Connection", "Delete", "", [], .Parted) } }
+    s.list_profiles(mut wf)
+}
+
+pub fn Services.set_wifi(mut s: Services, on: bool) needs { Os } {
+    s.system.set(NM, NM_PATH, NM, "WirelessEnabled", "b", if on { "1" } else { "0" })
+}
+
+test "locks are read from what an access point announces" {
+    assert lock_of(false, 0, 0) == .Open && lock_of(true, 0, 0) == .Wep
+    assert lock_of(true, 0, 0x188) == .Password && lock_of(true, 0x144, 0) == .Password
+    // WPA2 and WPA3 together are joined with the plain password both take.
+    assert lock_of(true, 0, 0x588) == .Password && lock_of(true, 0, 0x488) == .Sae
+    assert lock_of(true, 0, 0x288) == .Office && lock_of(false, 0, 0x888) == .Owe
+}
+
+priv fn a_net(ssid: str, strength: u32, known: bool, here: bool) -> Net { Net { ssid: ssid.clone(), ap: "", strength, lock: .Open, known, here } }
+
+priv fn order(wf: Wifi) -> str {
+    let out: str = ""
+    for n in wf.nets { out.push(n.ssid) }
+    out
+}
+
+test "the list holds still once it is there" {
+    let wf: Wifi = Wifi.new()
+    wf.settle([a_net("a", 20, false, false), a_net("b", 90, false, false), a_net("c", 30, true, false), a_net("d", 10, true, true)])
+    assert order(wf) == "dcba"
+    wf.settle([a_net("e", 99, false, false), a_net("a", 95, false, false), a_net("b", 9, false, false), a_net("d", 10, true, true)])
+    assert order(wf) == "dbae" && wf.nets[1].strength == 9
+    // Joining another network moves nothing under the pointer.
+    wf.settle([a_net("a", 95, true, true), a_net("b", 9, false, false), a_net("d", 10, true, false)])
+    assert order(wf) == "dba" && wf.nets[2].here
+}
+
+test "what a saved connection is for" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let all: u64 = open_array(mut b, 8)
+    put_text(mut b, "connection")
+    let c: u64 = open_array(mut b, 8)
+    put_text(mut b, "timestamp")
+    put_sig(mut b, "t")
+    pad(mut b, 8)
+    b.push_u64_le(12345)
+    close_array(mut b, c, 8)
+    pad(mut b, 8)
+    put_text(mut b, "802-11-wireless")
+    let w: u64 = open_array(mut b, 8)
+    put_text(mut b, "ssid")
+    put_sig(mut b, "ay")
+    put_u32(mut b, 4)
+    b.push_str("Home")
+    close_array(mut b, w, 8)
+    close_array(mut b, all, 8)
+    let wf: Wifi = Wifi.new()
+    wf.take_settings("/1", b.view_of())
+    wf.take_settings("/1", b.view_of())
+    assert wf.profiles.len() == 1 && wf.profiles[0].used == 12345 && wf.profile_for("Home") == "/1" && wf.profile_for("x") == ""
+}

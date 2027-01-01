@@ -1,0 +1,17 @@
+/// marrow: a small Wayland shell for Hyprland on Arch Linux. One bar, one panel with a section for
+/// each thing, and the notification daemon, drawn by the CPU into shared memory. No toolkit, no GPU
+/// context, no threads.
+Package {
+    name: "marrow"
+    version: "0.3.0"
+    entry: "marrow.main"
+    src: "src"
+    deps: [
+        Dep { name: "text.font", source: .Blood }
+    ]
+    ffi: Ffi { symbols: [
+        "socket", "connect", "bind", "listen", "accept4", "close", "read", "write", "poll",
+        "recvmsg", "sendmsg", "send", "memfd_create", "ftruncate", "pwrite", "fallocate",
+        "memset", "memcpy", "mmap", "munmap", "mkdir", "unlink", "chmod", "open", "pread", "setsockopt", "getuid", "malloc_trim", "mlockall",
+    ] }
+}

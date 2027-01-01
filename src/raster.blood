@@ -1,0 +1,507 @@
+/// The painter: a small tile of pixels that slides over whatever part of a surface changed, and an
+/// exact-area coverage rasteriser for letters and icons. Everything is drawn by the CPU, once, when
+/// it changes.
+namespace marrow
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub const Rect.NONE: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }
+
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(r: Rect) -> i32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i32 { r.y + r.h }
+pub fn Rect.is_empty(r: Rect) -> bool { r.w <= 0 || r.h <= 0 }
+pub fn Rect.has(r: Rect, x: i32, y: i32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+pub fn Rect.meets(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+pub fn Rect.cut(a: Rect, b: Rect) -> Rect {
+    let x: i32 = imax(a.x, b.x)
+    let y: i32 = imax(a.y, b.y)
+    let w: i32 = imin(a.right(), b.right()) - x
+    let h: i32 = imin(a.bottom(), b.bottom()) - y
+    if w <= 0 || h <= 0 { Rect.NONE } else { Rect { x, y, w, h } }
+}
+
+pub fn Rect.join(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x: i32 = imin(a.x, b.x)
+    let y: i32 = imin(a.y, b.y)
+    Rect { x, y, w: imax(a.right(), b.right()) - x, h: imax(a.bottom(), b.bottom()) - y }
+}
+
+@inline(always)
+pub fn imin(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline(always)
+pub fn imax(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline(always)
+pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+pub fn unit(a: f32) -> f32 { if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a } }
+@inline(always)
+pub fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// How many pixels are composed at once: 32 KiB, which fits the first-level cache.
+pub const TILE: u64 = 8192
+
+/// A window of premultiplied ARGB pixels at `at` on the surface being painted.
+pub struct Canvas {
+    pub px: Vec<u32>
+    pub at: Rect
+}
+
+pub fn Canvas.new() -> Canvas { Canvas { px: Vec.filled(TILE, 0), at: Rect.NONE } }
+
+pub fn Canvas.aim(mut c: Canvas, r: Rect) {
+    c.at = r
+    std.slice.fill(mut c.px.slice_mut(0, (r.w * r.h).to_u64()), 0)
+}
+
+/// Opaque `rgb` laid over premultiplied `dst` with coverage `a` of 255.
+@inline(always)
+@overflow(wrap)
+pub fn over(dst: u32, rgb: u32, a: u32) -> u32 {
+    let k: u32 = a + (a >> 7)
+    let ik: u32 = 256 - k
+    let rb: u32 = (((rgb & 0xff00ff) * k + (dst & 0xff00ff) * ik) >> 8) & 0xff00ff
+    let ag: u32 = ((((rgb >> 8) & 0xff) | 0xff0000) * k + ((dst >> 8) & 0xff00ff) * ik) & 0xff00ff00
+    rb | ag
+}
+
+/// `a` turned `t` of 256 towards `b`.
+@inline(always)
+@overflow(wrap)
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let it: u32 = 256 - t
+    let rb: u32 = (((b & 0xff00ff) * t + (a & 0xff00ff) * it) >> 8) & 0xff00ff
+    let g: u32 = (((b & 0xff00) * t + (a & 0xff00) * it) >> 8) & 0xff00
+    rb | g
+}
+
+@inline(always)
+pub fn all8u(x: u32) -> simd<u32, 8> { std.simd.u32x8.splat(x) }
+
+/// `mix` for eight pixels.
+@inline(always)
+@overflow(wrap)
+pub fn mix8(a: simd<u32, 8>, b: simd<u32, 8>, t: simd<u32, 8>) -> simd<u32, 8> {
+    let (rb, g, it): (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) = (all8u(0xff00ff), all8u(0xff00), all8u(256) - t)
+    ((((b & rb) * t + (a & rb) * it) >> all8u(8)) & rb) | ((((b & g) * t + (a & g) * it) >> all8u(8)) & g)
+}
+
+/// `to` becomes the row `a` turned `t` of 256 towards the row `b`.
+pub fn blend(a: [u32], b: [u32], mut to: [u32], t: u32) {
+    let (n, j, part): (u64, u64, simd<u32, 8>) = (to.len(), 0, all8u(t))
+    while j + 8 <= n {
+        std.simd.u32x8.store_slice(mix8(std.simd.u32x8.load_slice(a, j), std.simd.u32x8.load_slice(b, j), part), mut to, j)
+        j += 8
+    }
+    while j < n {
+        to[j] = mix(a[j], b[j], t)
+        j += 1
+    }
+}
+
+/// Lays the row `from` into `to`, wider or narrower than it was. The middle of the first pixel is
+/// `at` of it, and the next are `step` apart, both in 65536ths of a pixel.
+@overflow(wrap)
+pub fn stretch(from: [u32], mut to: [u32], at: u64, step: u64) {
+    let (n, end, j): (u64, u64, u64) = (to.len(), from.len() << 16, 0)
+    let (solid, eight): (simd<u32, 8>, simd<u32, 8>) = (all8u(0xff000000), all8u(8))
+    if step < 98304 {
+        // Between two pixels it is something of both, so that it glides.
+        let k: u64 = if at > 32768 { at - 32768 } else { 0 }
+        let ramp: simd<u32, 8> = std.simd.u32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]) * all8u(step.to_u32())
+        while j + 8 <= n && k + 8 * step + 65536 < end {
+            let part: simd<u32, 8> = ((all8u((k & 0xffff).to_u32()) + ramp) >> eight) & all8u(255)
+            std.simd.u32x8.store_slice(mix8(every(from, k, step), every(from, k + 65536, step), part) | solid, mut to, j)
+            j += 8
+            k += 8 * step
+        }
+        while j < n {
+            to[j] = 0xff000000 | mix(near(from, k), near(from, k + 65536), ((k >> 8) & 255).to_u32())
+            j += 1
+            k += step
+        }
+        return
+    }
+    // Squeezed, it takes four looks for each pixel, or writing would turn into noise.
+    let (k, fine): (u64, u64) = (at, step >> 2)
+    let (rb, two, bits): (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) = (all8u(0xff00ff), all8u(0x020002), all8u(2))
+    while j + 8 <= n && k + 8 * step < end {
+        let (a, b): (simd<u32, 8>, simd<u32, 8>) = (every(from, k, step), every(from, k + fine, step))
+        let (c, d): (simd<u32, 8>, simd<u32, 8>) = (every(from, k + 2 * fine, step), every(from, k + 3 * fine, step))
+        let odd: simd<u32, 8> = (a & rb) + (b & rb) + (c & rb) + (d & rb) + two
+        let even: simd<u32, 8> = ((a >> eight) & rb) + ((b >> eight) & rb) + ((c >> eight) & rb) + ((d >> eight) & rb) + two
+        std.simd.u32x8.store_slice(((odd >> bits) & rb) | (((even >> bits) & rb) << eight) | solid, mut to, j)
+        j += 8
+        k += 8 * step
+    }
+    while j < n {
+        to[j] = 0xff000000 | near(from, k)
+        j += 1
+        k += step
+    }
+}
+
+/// The pixel at `k`, or the last one: a row is never read past its end, whatever the rounding did.
+@inline(always)
+priv fn near(from: [u32], k: u64) -> u32 {
+    let i: u64 = k >> 16
+    from[if i < from.len() { i } else { from.len() - 1 }]
+}
+
+/// Eight pixels of `from`, `step` apart.
+@inline(always)
+@overflow(wrap)
+priv fn every(from: [u32], k: u64, step: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([from[k >> 16], from[(k + step) >> 16], from[(k + 2 * step) >> 16], from[(k + 3 * step) >> 16]
+        from[(k + 4 * step) >> 16], from[(k + 5 * step) >> 16], from[(k + 6 * step) >> 16], from[(k + 7 * step) >> 16]])
+}
+
+/// Every pixel of `to` becomes what two pixels of the row `a` and two of the row `b` below it are
+/// together.
+@overflow(wrap)
+pub fn quarter(a: [u32], b: [u32], mut to: [u32]) {
+    let n: u64 = to.len()
+    for j in 0..n {
+        let (p, q, r, s): (u32, u32, u32, u32) = (a[j * 2], a[j * 2 + 1], b[j * 2], b[j * 2 + 1])
+        let odd: u32 = (p & 0xff00ff) + (q & 0xff00ff) + (r & 0xff00ff) + (s & 0xff00ff) + 0x020002
+        let even: u32 = ((p >> 8) & 0xff00ff) + ((q >> 8) & 0xff00ff) + ((r >> 8) & 0xff00ff) + ((s >> 8) & 0xff00ff) + 0x020002
+        to[j] = ((odd >> 2) & 0xff00ff) | ((even << 6) & 0xff00ff00)
+    }
+}
+
+/// Turns opaque pixels `t` of 256 towards black.
+@overflow(wrap)
+pub fn shade(mut to: [u32], t: u32) {
+    let (n, j): (u64, u64) = (to.len(), 0)
+    let (rb, ag, eight): (simd<u32, 8>, simd<u32, 8>, simd<u32, 8>) = (std.simd.u32x8.splat(0xff00ff), std.simd.u32x8.splat(0xff00), std.simd.u32x8.splat(8))
+    let (left, solid): (simd<u32, 8>, simd<u32, 8>) = (std.simd.u32x8.splat(256 - t), std.simd.u32x8.splat(0xff000000))
+    while j + 8 <= n {
+        let v: simd<u32, 8> = std.simd.u32x8.load_slice(to, j)
+        std.simd.u32x8.store_slice(solid | ((((v & rb) * left) >> eight) & rb) | ((((v & ag) * left) >> eight) & ag), mut to, j)
+        j += 8
+    }
+    while j < n {
+        to[j] = 0xff000000 | mix(to[j] & 0xffffff, 0, t)
+        j += 1
+    }
+}
+
+/// Adds `v` levels to every channel, for grain.
+@inline(always)
+pub fn lift(c: u32, v: i32) -> u32 {
+    let r: i32 = imin(255, imax(0, ((c >> 16) & 255).to_i32() + v))
+    let g: i32 = imin(255, imax(0, ((c >> 8) & 255).to_i32() + v))
+    let b: i32 = imin(255, imax(0, (c & 255).to_i32() + v))
+    (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+@inline(always)
+pub fn Canvas.index(c: Canvas, x: i32, y: i32) -> u64 {
+    ((y - c.at.y) * c.at.w + (x - c.at.x)).to_u64()
+}
+
+/// Blends one pixel that is known to lie in the tile.
+@inline(always)
+pub fn Canvas.dot(mut c: Canvas, x: i32, y: i32, rgb: u32, a: u32) {
+    let i: u64 = c.index(x, y)
+    c.px[i] = over(c.px[i], rgb, a)
+}
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, rgb: u32, a: u32 = 255) {
+    let k: Rect = r.cut(c.at)
+    for y in k.y..k.bottom() {
+        let i: u64 = c.index(k.x, y)
+        for j in i..i + k.w.to_u64() { c.px[j] = over(c.px[j], rgb, a) }
+    }
+}
+
+/// A cut: a straight mark that tapers from `w0` wide to `w1`.
+pub fn Canvas.cut(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, w0: f32, w1: f32, rgb: u32, a: f32 = 1.0) {
+    let pad: f32 = fmax(w0, w1) * 0.5 + 1.0
+    let box: Rect = frect(fmin(x0, x1) - pad, fmin(y0, y1) - pad, fmax(x0, x1) + pad, fmax(y0, y1) + pad).cut(c.at)
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let len2: f32 = fmax(dx * dx + dy * dy, 0.0001)
+    for y in box.y..box.bottom() {
+        for x in box.x..box.right() {
+            let px: f32 = x.to_f32() + 0.5 - x0
+            let py: f32 = y.to_f32() + 0.5 - y0
+            let t: f32 = unit((px * dx + py * dy) / len2)
+            let ex: f32 = px - dx * t
+            let ey: f32 = py - dy * t
+            let d: f32 = (ex * ex + ey * ey).sqrt() - mixf(w0, w1, t) * 0.5
+            let k: f32 = unit(0.5 - d) * a
+            if k > 0.004 { c.dot(x, y, rgb, (k * 255.0).to_u32()) }
+        }
+    }
+}
+
+/// The whole pixels that cover a fractional box.
+pub fn frect(x0: f32, y0: f32, x1: f32, y1: f32) -> Rect {
+    let x: i32 = x0.floor().to_i32()
+    let y: i32 = y0.floor().to_i32()
+    Rect { x, y, w: x1.ceil().to_i32() - x, h: y1.ceil().to_i32() - y }
+}
+
+/// Signed-area accumulation: every edge adds its exact coverage to the cells it crosses, and a
+/// running sum along each row turns that into the filled shape.
+pub struct Path {
+    pub w: i32
+    pub h: i32
+    acc: Vec<f32>
+    scale: f32
+    ox: f32
+    oy: f32
+    px: f32
+    py: f32
+    sx: f32
+    sy: f32
+}
+
+pub fn Path.new() -> Path {
+    Path { w: 0, h: 0, acc: [], scale: 1.0, ox: 0.0, oy: 0.0, px: 0.0, py: 0.0, sx: 0.0, sy: 0.0 }
+}
+
+/// Starts a shape of `w` by `h` pixels. Points are scaled by `scale`, then moved by `ox`, `oy`;
+/// a negative `scale` turns the picture the right way up for fonts.
+pub fn Path.start(mut p: Path, w: i32, h: i32, scale: f32, ox: f32, oy: f32) {
+    p.w = w
+    p.h = h
+    p.scale = scale
+    p.ox = ox
+    p.oy = oy
+    let n: u64 = ((w + 2) * h).to_u64()
+    p.acc.clear()
+    for _i in 0..n { p.acc.push(0.0) }
+}
+
+priv fn Path.edge(mut p: Path, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let up: bool = ay > by
+    let dir: f32 = if up { -1.0 } else { 1.0 }
+    let x0: f32 = if up { bx } else { ax }
+    let y0: f32 = if up { by } else { ay }
+    let x1: f32 = if up { ax } else { bx }
+    let y1: f32 = if up { ay } else { by }
+    let dxdy: f32 = (x1 - x0) / (y1 - y0)
+    let wide: f32 = p.w.to_f32()
+    let x: f32 = if y0 < 0.0 { x0 - y0 * dxdy } else { x0 }
+    let row: i32 = imax(0, y0.floor().to_i32())
+    let last: i32 = imin(p.h, y1.ceil().to_i32())
+    while row < last {
+        let top: f32 = row.to_f32()
+        let dy: f32 = fmin(top + 1.0, y1) - fmax(top, y0)
+        let nx: f32 = x + dxdy * dy
+        let d: f32 = dy * dir
+        let lo: f32 = fmin(fmax(fmin(x, nx), 0.0), wide)
+        let hi: f32 = fmin(fmax(fmax(x, nx), 0.0), wide)
+        let lof: f32 = lo.floor()
+        let base: u64 = (row * (p.w + 2)).to_u64()
+        let li: u64 = lof.to_u64()
+        let hi1: f32 = hi.ceil()
+        let hi_i: u64 = hi1.to_u64()
+        if hi_i <= li + 1 {
+            let m: f32 = 0.5 * (lo + hi) - lof
+            p.acc[base + li] += d - d * m
+            p.acc[base + li + 1] += d * m
+        } else {
+            let s: f32 = 1.0 / (hi - lo)
+            let f0: f32 = 1.0 - (lo - lof)
+            let a0: f32 = 0.5 * s * f0 * f0
+            let f1: f32 = hi - hi1 + 1.0
+            let am: f32 = 0.5 * s * f1 * f1
+            p.acc[base + li] += d * a0
+            if hi_i == li + 2 {
+                p.acc[base + li + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1: f32 = s * (0.5 + f0)
+                p.acc[base + li + 1] += d * (a1 - a0)
+                for k in li + 2..hi_i - 1 { p.acc[base + k] += d * s }
+                let a2: f32 = a1 + (hi_i - li - 3).to_f32() * s
+                p.acc[base + hi_i - 1] += d * (1.0 - a2 - am)
+            }
+            p.acc[base + hi_i] += d * am
+        }
+        x = nx
+        row += 1
+    }
+}
+
+pub fn Path.to(mut p: Path, x: f32, y: f32) {
+    p.px = x
+    p.py = y
+    p.sx = x
+    p.sy = y
+}
+
+priv fn Path.seg(mut p: Path, x: f32, y: f32) {
+    let s: f32 = p.scale
+    let sy: f32 = if s < 0.0 { s } else { s }
+    let sx: f32 = s.abs()
+    p.edge(p.px * sx + p.ox, p.py * sy + p.oy, x * sx + p.ox, y * sy + p.oy)
+    p.px = x
+    p.py = y
+}
+
+impl text.font.OutlineSink for Path {
+    fn move_to(mut sink: Path, x: f32, y: f32) { sink.to(x, y) }
+    fn line_to(mut sink: Path, x: f32, y: f32) { sink.seg(x, y) }
+    fn quad_to(mut sink: Path, cx: f32, cy: f32, x: f32, y: f32) {
+        let x0: f32 = sink.px
+        let y0: f32 = sink.py
+        // The curve strays from its chord by a quarter of this; three pieces hide that at text sizes.
+        let bend: f32 = ((x0 - 2.0 * cx + x).abs() + (y0 - 2.0 * cy + y).abs()) * sink.scale.abs()
+        let n: u32 = if bend < 0.5 { 2 } else if bend < 3.0 { 4 } else { 8 }
+        for i in 1..=n {
+            let t: f32 = i.to_f32() / n.to_f32()
+            let u: f32 = 1.0 - t
+            sink.seg(u * u * x0 + 2.0 * u * t * cx + t * t * x, u * u * y0 + 2.0 * u * t * cy + t * t * y)
+        }
+    }
+    fn cubic_to(mut sink: Path, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        let x0: f32 = sink.px
+        let y0: f32 = sink.py
+        for i in 1..=8u32 {
+            let t: f32 = i.to_f32() / 8.0
+            let u: f32 = 1.0 - t
+            let a: f32 = u * u * u
+            let b: f32 = 3.0 * u * u * t
+            let c: f32 = 3.0 * u * t * t
+            let d: f32 = t * t * t
+            sink.seg(a * x0 + b * c1x + c * c2x + d * x, a * y0 + b * c1y + c * c2y + d * y)
+        }
+    }
+    fn close(mut sink: Path) {
+        let x: f32 = sink.sx
+        let y: f32 = sink.sy
+        sink.seg(x, y)
+    }
+}
+
+/// A filled polygon from `x, y` pairs.
+pub fn Path.poly(mut p: Path, pts: [f32]) {
+    if pts.len() < 6 { return }
+    // Every piece of an icon must wind the same way, or pieces would cut holes in each other.
+    let area: f32 = 0.0
+    let n: u64 = pts.len() / 2
+    for i in 0..n {
+        let j: u64 = (i + 1) % n
+        area += pts[i * 2] * pts[j * 2 + 1] - pts[j * 2] * pts[i * 2 + 1]
+    }
+    if area >= 0.0 {
+        p.to(pts[0], pts[1])
+        for i in 1..n { p.seg(pts[i * 2], pts[i * 2 + 1]) }
+    } else {
+        p.to(pts[n * 2 - 2], pts[n * 2 - 1])
+        for i in 1..n {
+            let j: u64 = n - 1 - i
+            p.seg(pts[j * 2], pts[j * 2 + 1])
+        }
+    }
+    let x: f32 = p.sx
+    let y: f32 = p.sy
+    p.seg(x, y)
+}
+
+/// A straight stroke; `w0` and `w1` are its widths at each end, so cuts can taper.
+pub fn Path.stroke(mut p: Path, x0: f32, y0: f32, x1: f32, y1: f32, w0: f32, w1: f32) {
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let l: f32 = fmax((dx * dx + dy * dy).sqrt(), 0.0001)
+    let nx: f32 = -dy / l * 0.5
+    let ny: f32 = dx / l * 0.5
+    p.poly([x0 + nx * w0, y0 + ny * w0, x1 + nx * w1, y1 + ny * w1, x1 - nx * w1, y1 - ny * w1, x0 - nx * w0, y0 - ny * w0])
+}
+
+pub fn Path.disc(mut p: Path, cx: f32, cy: f32, r: f32) { p.arc(cx, cy, r, 0.0, 0.0, 1.0) }
+
+/// A ring or pie piece between turns `from` and `till` (1.0 is a full circle, 0 points right and it
+/// runs clockwise). `inner` is the hole's radius.
+pub fn Path.arc(mut p: Path, cx: f32, cy: f32, r: f32, inner: f32, from: f32, till: f32) {
+    let n: u64 = 24
+    let pts: Vec<f32> = Vec.with_capacity<f32>(128)
+    for i in 0..=n {
+        let a: f32 = (from + (till - from) * i.to_f32() / n.to_f32()) * 6.2831853
+        pts.push(cx + a.cos() * r)
+        pts.push(cy + a.sin() * r)
+    }
+    if inner > 0.0 {
+        for i in 0..=n {
+            let a: f32 = (till - (till - from) * i.to_f32() / n.to_f32()) * 6.2831853
+            pts.push(cx + a.cos() * inner)
+            pts.push(cy + a.sin() * inner)
+        }
+    }
+    p.poly(pts)
+}
+
+/// Appends the finished shape as one coverage byte per pixel.
+pub fn Path.finish(p: Path, mut out: Vec<u8>) {
+    for y in 0..p.h {
+        let base: u64 = (y * (p.w + 2)).to_u64()
+        let sum: f32 = 0.0
+        for x in 0..p.w.to_u64() {
+            sum += p.acc[base + x]
+            out.push((fmin(sum.abs(), 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+}
+
+test "a square covers exactly its own area" {
+    let p: Path = Path.new()
+    p.start(4, 4, 1.0, 0.0, 0.0)
+    p.poly([1.0, 1.0, 3.0, 1.0, 3.0, 2.5, 1.0, 2.5])
+    let m: Vec<u8> = []
+    p.finish(mut m)
+    assert m == [0, 0, 0, 0, 0, 255, 255, 0, 0, 128, 128, 0, 0, 0, 0, 0]
+}
+
+test "overlapping pieces add up to one solid shape whichever way they were wound" {
+    let p: Path = Path.new()
+    p.start(3, 1, 1.0, 0.0, 0.0)
+    p.poly([0.0, 0.0, 2.0, 0.0, 2.0, 1.0, 0.0, 1.0])
+    p.poly([3.0, 1.0, 3.0, 0.0, 1.0, 0.0, 1.0, 1.0])
+    let m: Vec<u8> = []
+    p.finish(mut m)
+    assert m == [255, 255, 255]
+}
+
+test "a wide shallow edge keeps its area" {
+    let p: Path = Path.new()
+    p.start(8, 1, 1.0, 0.0, 0.0)
+    p.poly([0.0, 1.0, 8.0, 0.0, 8.0, 1.0])
+    let m: Vec<u8> = []
+    p.finish(mut m)
+    let sum: u64 = 0
+    for v in m { sum += v.to_u64() }
+    assert sum > 1012 && sum < 1028
+}
+
+test "opaque paint replaces, clear paint does nothing" {
+    assert over(0xff102030, 0xabcdef, 255) == 0xffabcdef
+    assert over(0xff102030, 0xabcdef, 0) == 0xff102030
+    assert over(0, 0xffffff, 128) >> 24 == 128
+}
+
+test "rectangles cut and join" {
+    let a: Rect = rect(0, 0, 10, 10)
+    let b: Rect = rect(5, 6, 10, 10)
+    assert a.cut(b) == rect(5, 6, 5, 4)
+    assert a.join(b) == rect(0, 0, 15, 16)
+    assert a.cut(rect(20, 0, 5, 5)).is_empty()
+    assert a.meets(b) && !a.meets(rect(10, 0, 1, 1))
+}

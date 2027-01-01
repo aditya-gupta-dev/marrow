@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "marrow-shell"
+version = "0.3.0"
+description = "Add your own icons and sections to the marrow shell"
+license = "MIT"
+requires-python = ">=3.9"
+
+[project.urls]
+Repository = "https://github.com/aditya-gupta-dev/marrow"
+
+[tool.setuptools]
+py-modules = ["marrow"]

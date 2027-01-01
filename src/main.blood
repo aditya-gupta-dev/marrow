@@ -1,0 +1,96 @@
+/// marrow: a bar, a panel and a notification daemon for Hyprland, in one small process.
+namespace marrow
+
+/// The same as in package.blood; `make check` compares them.
+const VERSION: str = "0.3.0"
+
+const USAGE: str = """
+    marrow               run the shell
+    marrow ACTION        tell the running shell to do something
+    marrow --help        show this
+    marrow --version     show which marrow this is
+
+    Actions:
+    """
+
+const MORE: str = """
+
+    A component that is connected has actions as well:
+      NAME                 Show or hide its section
+      NAME BUTTON          Press a button or a row in it, such as `marrow music next`
+    """
+
+priv fn usage() -> str {
+    let out: str = "$USAGE\n"
+    for (name, about) in ACTIONS {
+        out.push("  $name")
+        for _i in name.len()..18 { out.push(" ") }
+        out.push("$about\n")
+    }
+    out.push("$MORE\n")
+    out
+}
+
+/// Sends one action to the running shell.
+priv fn tell(path: str, action: str) -> u8 needs { Os, std.sys.Stdio } {
+    let fd: i32 = dial(path) ?? -1
+    if fd < 0 {
+        std.sys.Stdio.eprintln("marrow: the shell is not running; start it with `marrow`")
+        return 1
+    }
+    let _ = try send_all(fd, action)
+    let buf: Vec<u8> = Vec.filled(16, 0)
+    let n: i64 = Os.read(fd, mut buf) ?? 0
+    let _ = Os.close(fd)
+    if n == 2 { return 0 }
+    std.sys.Stdio.eprintln("marrow: no action is called \"$action\"; see `marrow --help`")
+    2
+}
+
+/// The socket other `marrow` calls talk to. Only this user can open it.
+priv fn listen_at(path: str) -> i32 needs { Os } {
+    let _ = try Os.unlink("$path\0")
+    let fd: i32 = Os.socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) ?? return -1
+    if (try Os.bind(fd, sun(path), 110)).is_err() { return -1 }
+    let _ = try Os.chmod("$path\0", 0o600)
+    let _ = try Os.listen(fd, 4)
+    fd
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Os } {
+        let args: Vec<str> = std.os.args()
+        let runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/${Os.getuid()}"
+        let socket: str = "$runtime/marrow.sock"
+        if args.len() > 0 {
+            if args[0] == "--help" || args[0] == "-h" {
+                let _ = try std.sys.Stdio.write_out(usage())
+                return 0
+            }
+            if args[0] == "--version" || args[0] == "-V" {
+                let _ = try std.sys.Stdio.write_out("marrow $VERSION\n")
+                return 0
+            }
+            let words: str = ""
+            for a in args { words = if words.is_empty() { a.clone() } else { "$words $a" } }
+            return tell(socket, words)
+        }
+        let other: i32 = dial(socket) ?? -1
+        if other >= 0 {
+            std.sys.Stdio.eprintln("marrow: already running; stop it with `marrow quit`")
+            return 1
+        }
+        let display: str = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+        let fd: i32 = dial(if display.starts_with("/") { display } else { "$runtime/$display" }) ?? -1
+        if fd < 0 {
+            std.sys.Stdio.eprintln("marrow: cannot reach the compositor at $display; run it inside Hyprland")
+            return 1
+        }
+        let config: str = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"
+        let s: Shell = Shell.start(fd, runtime, std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? "", std.sys.Env.var("MARROW_RFKILL") ?? "/dev/rfkill", "$config/marrow/marrow.conf")
+        let code: u8 = s.run(listen_at(socket), listen_at("$runtime/marrow-components.sock"), std.sys.Env.var("MARROW_SYSTEM_BUS") ?? "/run/dbus/system_bus_socket", std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=$runtime/bus")
+        let _ = try Os.unlink("$socket\0")
+        let _ = try Os.unlink("$runtime/marrow-components.sock\0")
+        code
+    }
+}

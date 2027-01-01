@@ -1,0 +1,6 @@
+* text=auto eol=lf
+src/font_data.blood linguist-generated
+tests/lib/us.xkb linguist-generated
+*.png binary
+*.gif binary
+*.jpg binary

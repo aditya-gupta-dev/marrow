@@ -1,0 +1,355 @@
+/// The notification daemon: `org.freedesktop.Notifications` as the desktop specification has it.
+/// While another program already answers to that name, marrow listens along instead, so its list is
+/// complete without taking anything away.
+namespace marrow
+
+pub const NOTES: str = "org.freedesktop.Notifications"
+pub const NOTES_PATH: str = "/org/freedesktop/Notifications"
+/// More than this and the oldest go.
+pub const MOST_NOTES: u64 = 50
+pub const MOST_POPUPS: u64 = 3
+
+pub struct Note {
+    pub id: u32
+    /// Overheard: another daemon shows it, so there is no one to send an answer to.
+    pub overheard: bool
+    pub app: str
+    pub title: str
+    pub body: str
+    /// The body as it breaks over lines, once it has been measured.
+    pub lines: Vec<str>
+    /// Keys and labels, without the one that stands for clicking the note itself.
+    pub actions: Vec<(str, str)>
+    pub opens: bool
+    pub urgency: u32
+    pub at: str
+    /// When its pop-up goes away: 0 when it is not up, and the far future when it has to be seen.
+    pub until: u64
+    pub seen: bool
+    passing: bool
+    resident: bool
+}
+
+pub struct Notes {
+    /// Newest first.
+    pub all: Vec<Note>
+    next: u32
+    /// Programs send here; otherwise another daemon has the name.
+    pub mine: bool
+    pub quiet: bool
+}
+
+pub fn Notes.new() -> Notes { Notes { all: [], next: 0, mine: false, quiet: false } }
+
+pub const FOREVER: u64 = 0xffffffffffffffff
+
+pub fn Notes.unread(n: Notes) -> u32 {
+    let c: u32 = 0
+    for x in n.all { if !x.seen { c += 1 } }
+    c
+}
+
+pub fn Notes.popups(n: Notes) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n.all.len() { if n.all[i].until != 0 && out.len() < MOST_POPUPS { out.push(i) } }
+    out
+}
+
+/// When the next pop-up runs out; 0 when none will.
+pub fn Notes.next_end(n: Notes) -> u64 {
+    let t: u64 = 0
+    for x in n.all { if x.until != 0 && x.until != FOREVER && (t == 0 || x.until < t) { t = x.until } }
+    t
+}
+
+pub fn Notes.find(n: Notes, id: u32) -> Option<u64> {
+    for i in 0..n.all.len() { if n.all[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Takes in the body of a `Notify` call and answers the note's id.
+pub fn Notes.take(mut n: Notes, b: [u8], overheard: bool, now: u64, clock: str) -> u32 {
+    let w: Walk = Walk.new()
+    let app: str = one_line(w.text(b))
+    let over: u32 = w.u32(b)
+    let _ = w.text(b)
+    let title: str = one_line(plain(w.text(b)))
+    let body: str = plain(w.text(b)).trim().clone()
+    let actions: Vec<(str, str)> = []
+    let opens: bool = false
+    let end: u64 = w.array(b, 4)
+    while w.at < end && !w.bad {
+        let key: str = w.text(b)
+        let label: str = one_line(w.text(b))
+        if key == "default" { opens = true } else if !label.is_empty() && actions.len() < 3 { actions.push((key, label)) }
+    }
+    let h: Vec<Value> = w.pick(b, ["urgency", "transient", "desktop-entry", "resident"])
+    let wait: i32 = w.u32(b).to_i32()
+    if w.bad { return 0 }
+    let urgency: u32 = imin(2, h[0].num.to_i32()).to_u32()
+    // No hint at all means normal, which the specification numbers 1.
+    if h[0].num == 0 && !has_urgency(b) { urgency = 1 }
+    let stay: u64 = if wait == 0 || (wait < 0 && urgency == 2) { 0 } else if wait > 0 { wait.to_u64() * 1_000_000 } else if urgency == 0 { 4_000_000_000 } else { 6_000_000_000 }
+    let id: u32 = 0
+    let at: Option<u64> = if over == 0 { .None } else if overheard { n.last_from(app) } else { n.find(over) }
+    if at is .Some(i) {
+        id = n.all[i].id
+        let _ = n.all.remove(i) ?? return 0
+    } else {
+        n.next += 1
+        id = n.next
+    }
+    let up: bool = !overheard && (!n.quiet || urgency == 2)
+    let x: Note = Note {
+        id, overheard
+        app: if app.is_empty() || app == "notify-send" { h[2].text.clone() } else { app }
+        title, body, lines: [], actions: if overheard { [] } else { actions }, opens: opens && !overheard, urgency, at: clock.clone()
+        until: if !up { 0 } else if stay == 0 { FOREVER } else { now + stay }
+        seen: false, passing: h[1].num == 1, resident: h[3].num == 1
+    }
+    let _ = try n.all.insert(0, move x)
+    while n.all.len() > MOST_NOTES { let _ = try n.all.pop() }
+    id
+}
+
+/// Whether the hints mention urgency at all. Found by its name; a note's own text comes earlier.
+priv fn has_urgency(b: [u8]) -> bool {
+    let k: [u8] = b"urgency\x00\x01"
+    let i: u64 = 0
+    while i + k.len() <= b.len() {
+        if b[i] == k[0] && b[i..i + k.len()].eq(k) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn Notes.last_from(n: Notes, app: str) -> Option<u64> {
+    for i in 0..n.all.len() { if n.all[i].overheard && n.all[i].app == app { return .Some(i) } }
+    .None
+}
+
+/// Takes the pop-ups down that had their time. Passing notes leave the list with them; their ids
+/// come back, because their programs want to know.
+pub fn Notes.expire(mut n: Notes, now: u64) -> Vec<u32> {
+    let gone: Vec<u32> = []
+    for i in 0..n.all.len() {
+        if n.all[i].until == 0 || n.all[i].until > now { continue }
+        n.all[i].until = 0
+        if n.all[i].passing { gone.push(n.all[i].id) }
+    }
+    for id in gone { if n.find(id) is .Some(i) { let _ = try n.all.remove(i) } }
+    gone
+}
+
+/// The whole list is on screen: everything is seen, and nothing has to pop up beside it.
+pub fn Notes.show_list(mut n: Notes) {
+    for i in 0..n.all.len() {
+        n.all[i].seen = true
+        n.all[i].until = 0
+    }
+}
+
+/// Text without the little markup the specification allows. Anything else in angle brackets was
+/// meant to be read.
+pub fn plain(s: str) -> str {
+    if !s.contains("<") && !s.contains("&") { return s.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '<' {
+            if (try s.find_from(">", i)).ok() is .Some(end) {
+                let tag: str = std.text.ascii_lower_str(s[i + 1..end].clone()).replace("/", "")
+                let name: str = tag.split(" ")[0].clone()
+                if name is "b" | "i" | "u" | "a" | "img" | "br" | "p" | "span" {
+                    if name == "br" || name == "p" { out.push_byte('\n') }
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        if c == '&' {
+            let hit: bool = false
+            for (name, is) in [("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&#x27;", "'"), ("&nbsp;", " ")] {
+                if !hit && i + name.len() <= s.len() && stands_at(s, i, name) {
+                    out.push_str(is)
+                    i += name.len()
+                    hit = true
+                }
+            }
+            if hit { continue }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Whether `t` stands at byte `i` of `s`.
+priv fn stands_at(s: str, i: u64, t: str) -> bool {
+    for j in 0..t.len() { if s.byte(i + j) != t.byte(j) { return false } }
+    true
+}
+
+/// Breaks `s` into at most `most` lines that fit `room`; the last one says when there was more.
+pub fn Type.wrap(mut t: Type, f: Face, px: u32, s: str, room: f32, most: u64) -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    for para in s.split("\n") {
+        let p: str = one_line(para.trim())
+        if p.is_empty() { continue }
+        let line: str = ""
+        for word in p.split(" ") {
+            if word.is_empty() { continue }
+            let next: str = if line.is_empty() { word.clone() } else { "$line $word" }
+            if t.measure(f, px, next) <= room || line.is_empty() {
+                line = next
+                continue
+            }
+            out.push(line)
+            line = word.clone()
+            if out.len() > most { break }
+        }
+        if !line.is_empty() { out.push(line) }
+        if out.len() > most { break }
+    }
+    let more: bool = out.len() > most
+    while out.len() > most { let _ = try out.pop() }
+    if more { out[most - 1].push(" …") }
+    // A word longer than a line, such as an address, is cut rather than broken.
+    for i in 0..out.len() { out[i] = t.fit(f, px, out[i], room) }
+    out
+}
+
+// ---- On the bus
+
+pub fn Services.ask_for_name(mut s: Services) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, NOTES)
+    // No flags: whoever has the name keeps it, and marrow is next in line.
+    put_u32(mut a, 0)
+    s.session.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", a.view_of(), .Name)
+}
+
+/// Listens along on a connection of its own, which the bus asks of everyone who does.
+pub fn Services.overhear(mut s: Services) needs { Os } {
+    if s.mirror.fd >= 0 { return }
+    s.mirror.dial(s.session_path)
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = open_array(mut a, 4)
+    put_text(mut a, "type='method_call',interface='org.freedesktop.Notifications',member='Notify'")
+    close_array(mut a, at, 4)
+    put_u32(mut a, 0)
+    s.mirror.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus.Monitoring", "BecomeMonitor", "asu", a.view_of(), .Mirror)
+}
+
+/// A program calls the notification service. Answers whether the list changed.
+pub fn Services.notes_called(mut s: Services, mut n: Notes, m: Message, now: u64, clock: str) -> bool needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    match m.member {
+        "GetCapabilities" => {
+            let at: u64 = open_array(mut a, 4)
+            for c in ["actions", "body", "persistence"] { put_text(mut a, c) }
+            close_array(mut a, at, 4)
+            s.session.answer(m, "as", a.view_of())
+        }
+        "GetServerInformation" => {
+            for t in ["marrow", "marrow", VERSION, "1.2"] { put_text(mut a, t) }
+            s.session.answer(m, "ssss", a.view_of())
+        }
+        "Notify" => {
+            let id: u32 = if m.sig == "susssasa{sv}i" { n.take(m.body, false, now, clock) } else { 0 }
+            if id == 0 {
+                s.session.refuse(m.sender, m.serial, "org.freedesktop.DBus.Error.InvalidArgs", "Notify takes susssasa{sv}i")
+                return false
+            }
+            put_u32(mut a, id)
+            s.session.answer(m, "u", a.view_of())
+            return true
+        }
+        "CloseNotification" => {
+            let w: Walk = Walk.new()
+            let id: u32 = w.u32(m.body)
+            s.session.answer(m, "", [])
+            return s.close_note(mut n, id, 3)
+        }
+        _ => s.session.refuse(m.sender, m.serial, "org.freedesktop.DBus.Error.UnknownMethod", "there is no such method")
+    }
+    false
+}
+
+/// Takes a note out and tells its program why: 1 ran out, 2 dismissed, 3 withdrawn.
+pub fn Services.close_note(mut s: Services, mut n: Notes, id: u32, why: u32) -> bool needs { Os } {
+    let .Some(i) = n.find(id) else { return false }
+    let overheard: bool = n.all[i].overheard
+    let _ = try n.all.remove(i)
+    if !overheard { s.say_closed(id, why) }
+    true
+}
+
+pub fn Services.say_closed(mut s: Services, id: u32, why: u32) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_u32(mut a, id)
+    put_u32(mut a, why)
+    s.session.signal(NOTES_PATH, NOTES, "NotificationClosed", "uu", a.view_of())
+}
+
+/// The person chose `key` on a note.
+pub fn Services.act_on_note(mut s: Services, mut n: Notes, id: u32, key: str) needs { Os } {
+    let .Some(i) = n.find(id) else { return }
+    if n.all[i].overheard { return }
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_u32(mut a, id)
+    put_text(mut a, key)
+    s.session.signal(NOTES_PATH, NOTES, "ActionInvoked", "us", a.view_of())
+    if n.all[i].resident { n.all[i].until = 0 } else { let _ = s.close_note(mut n, id, 2) }
+}
+
+/// What marrow itself has to say goes the way of every other program's.
+pub fn Services.notify(mut s: Services, title: str, body: str) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    notify_body(mut a, "marrow", 0, title, body, 1)
+    s.session.call(NOTES, NOTES_PATH, NOTES, "Notify", "susssasa{sv}i", a.view_of(), .Nothing)
+}
+
+priv fn notify_body(mut a: std.bytes.Bytes, app: str, over: u32, title: str, body: str, urgency: u8) {
+    put_text(mut a, app)
+    put_u32(mut a, over)
+    put_text(mut a, "")
+    put_text(mut a, title)
+    put_text(mut a, body)
+    put_u32(mut a, 0)
+    let at: u64 = open_array(mut a, 8)
+    put_text(mut a, "urgency")
+    put_sig(mut a, "y")
+    a.push_byte(urgency)
+    close_array(mut a, at, 8)
+    put_u32(mut a, std.u32.MAX)
+}
+
+test "markup goes, and what only looks like it stays" {
+    assert plain("<b>Ann</b> &amp; Bob<br/>hi") == "Ann & Bob\nhi"
+    assert plain("a < b > c, x<y") == "a < b > c, x<y"
+    assert plain("if (i<10) &nope; <tag>") == "if (i<10) &nope; <tag>"
+    assert plain("&lt;b&gt;") == "<b>"
+    assert plain("<a href=\"x\">link</a>") == "link"
+}
+
+test "notes come newest first, replace each other and run out" {
+    let n: Notes = Notes.new()
+    let say: fn(str, u32, u8) -> std.bytes.Bytes = { title, over, urgency =>
+        let a: std.bytes.Bytes = std.bytes.Bytes.new()
+        notify_body(mut a, "app", over, title, "body", urgency)
+        a
+    }
+    assert n.take(say("one", 0, 1).view_of(), false, 1000, "10:00") == 1
+    assert n.take(say("two", 0, 2).view_of(), false, 1000, "10:00") == 2
+    assert n.take(say("uno", 1, 1).view_of(), false, 2000, "10:01") == 1
+    assert n.all.len() == 2 && n.all[0].title == "uno" && n.all[1].urgency == 2
+    assert n.unread() == 2 && n.next_end() == 6_000_002_000
+    assert n.expire(6_000_002_000).is_empty() && n.popups().len() == 1 && n.all.len() == 2
+    n.quiet = true
+    let _ = n.take(say("three", 0, 1).view_of(), false, 1000, "10:02")
+    assert n.all[0].until == 0 && n.all.len() == 3
+    // Cut short, it is refused whole.
+    assert n.take(say("x", 0, 1).view_of()[0..30], false, 1000, "") == 0 && n.all.len() == 3
+}

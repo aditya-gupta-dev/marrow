@@ -1,0 +1,2017 @@
+/// The running shell: its surfaces, what the pointer and keyboard do to them, and the one loop that
+/// waits for everything at once. Between events the process sleeps in `poll`; while something moves
+/// it paints once for each frame the compositor asks for, and not once more.
+namespace marrow
+
+@derive(Copy, Eq)
+pub enum Role { Bar, Panel, Osd, Popups, Cat, Bleed }
+
+pub struct Surf {
+    pub role: Role
+    pub live: bool
+    output: u32
+    wl: u32
+    layer: u32
+    buf: u32
+    fd: i32
+    pub w: i32
+    pub h: i32
+    /// Configured, with a buffer of its own.
+    ready: bool
+    /// The compositor is still reading the last picture.
+    busy: bool
+    stale: bool
+    fresh: bool
+    /// A frame callback is on its way, and the last one has come.
+    waits: bool
+    turn: bool
+    /// How much of it is there; the rest is clear.
+    shown: i32
+    reach: i32
+    zones: Vec<Zone>
+    runs: Vec<Drip>
+    goal: Vec<Drip>
+    /// When it was first painted; only what something closed leaves ages.
+    born: u64
+    /// The cat: what it eats, the picture of that, how fast, and what was painted last.
+    meal: Meal
+    photo: Photo
+    speed: f32
+    coat: Coat
+    trail: Trail
+    cloth: Cloth
+}
+
+/// The surface below the cat's, with the window on it. First that is the picture as it was taken,
+/// then a buffer of its own in which it bends.
+struct Cloth {
+    wl: u32
+    sub: u32
+    view: u32
+    buf: u32
+    /// Where the buffer is mapped, and how large it is.
+    map: u64
+    w: i32
+    h: i32
+    busy: bool
+}
+
+priv fn Cloth.none() -> Cloth { Cloth { wl: 0, sub: 0, view: 0, buf: 0, map: 0, w: 0, h: 0, busy: false } }
+
+/// What the bar, the keys, the command line and Hyprland's global shortcuts can all ask for.
+pub const ACTIONS: [(str, str); 20] = [
+    ("sound", "Show or hide sound"), ("wifi", "Show or hide Wi-Fi"), ("bluetooth", "Show or hide Bluetooth")
+    ("power", "Show or hide power and light"), ("notifications", "Show or hide notifications"), ("shortcuts", "Show or hide the shell's shortcuts")
+    ("volume-up", "Raise the volume"), ("volume-down", "Lower the volume"), ("mute", "Mute or unmute the speakers")
+    ("mic-mute", "Mute or unmute the microphone"), ("light-up", "Brighten the screen"), ("light-down", "Dim the screen")
+    ("key-light-up", "Brighten the keyboard"), ("key-light-down", "Dim the keyboard")
+    ("quiet", "Hold or allow notification pop-ups"), ("profile", "Switch to the next power profile")
+    ("cat", "Turn the cat that eats windows on or off"), ("cat-spawn", "Let it come up anywhere, or in one place")
+    ("close", "Close the panel"), ("quit", "Stop marrow")
+]
+
+pub struct Shell {
+    w: Wire
+    registry: u32
+    compositor: u32
+    shm: u32
+    layers: u32
+    camera: u32
+    /// For a surface on a surface, and for one that is shown larger than it is.
+    subs: u32
+    views: u32
+    seat: u32
+    pointer: u32
+    keyboard: u32
+    cursors: u32
+    cursor: u32
+    shortcuts: u32
+    grabs: u32
+    grab: u32
+    /// Each screen's number in the registry, its object and what it is called.
+    outputs: Vec<(u32, u32, str)>
+    pub surfs: Vec<Surf>
+    m: Model
+    ty: Type
+    cv: Canvas
+    hw: Hw
+    hypr: Hypr
+    sv: Services
+    map: Keymap
+    /// The keymap as it came, not read until a key is pressed.
+    map_fd: i32
+    map_size: u32
+    runtime: str
+    /// The settings file, what is wrong with it, and what of that has been told.
+    conf: str
+    said: str
+    told: str
+    /// How windows closed before marrow held them still for the cat.
+    ends: Vec<Motion>
+    rfkill: str
+    control: i32
+    /// Where components knock.
+    door: i32
+    uevents: i32
+    now: u64
+    /// Something changed that a surface may show.
+    news: bool
+    // Motion
+    gaze: f32
+    closing: u64
+    scroll_to: i32
+    drip_left: u32
+    drip_at: u64
+    // Pointer
+    over: u32
+    px: i32
+    py: i32
+    moved: bool
+    /// The surface `hover` is on, whether the pointer or the keyboard brought it there.
+    on: u32
+    keyed: bool
+    hover: Part
+    hover_arg: u32
+    drag: Part
+    drag_arg: u32
+    wheel: i32
+    slide: i32
+    notches: i32
+    // Keyboard
+    shift: bool
+    caps: bool
+    mods: u32
+    held: u32
+    repeat_at: u64
+    osd: Part
+    osd_until: u64
+    warned: u32
+    pinned: bool
+    quit: bool
+}
+
+priv const NONE: u32 = 0xffffffff
+/// The bar with its teeth and all they can drool. Windows start below it, so nothing hangs over them.
+priv const BAR_REACH: i32 = BAR_H + BAR_DRIP
+/// How far under that pop-ups and levels float.
+priv const POPUP_TOP: u32 = 16
+priv const OSD_TOP: u32 = 24
+/// More windows than this closing at once are not eaten.
+priv const MOST_CATS: u64 = 3
+
+pub fn Shell.start(fd: i32, runtime: str, instance: str, rfkill: str, conf: str) -> Shell needs { Os, std.sys.Fs } {
+    Shell {
+        w: Wire.new(fd), registry: 0, compositor: 0, shm: 0, layers: 0, camera: 0, subs: 0, views: 0, seat: 0, pointer: 0, keyboard: 0, cursors: 0, cursor: 0
+        shortcuts: 0, grabs: 0, grab: 0, outputs: [], surfs: []
+        m: Model.new(), ty: Type.new(), cv: Canvas.new(), hw: Hw.open(), hypr: Hypr.open(runtime, instance)
+        sv: Services.new(), map: Keymap.new(), map_fd: -1, map_size: 0
+        runtime: runtime.clone(), conf: conf.clone(), said: "", told: "", ends: [], rfkill: rfkill.clone(), control: -1, door: -1, uevents: open_uevents(), now: 0, news: false
+        gaze: 0.0, closing: 0, scroll_to: 0, drip_left: 0, drip_at: 0
+        over: NONE, px: 0, py: 0, moved: false, on: NONE, keyed: false, hover: .None, hover_arg: 0, drag: .None, drag_arg: 0, wheel: 0, slide: 0, notches: 0
+        shift: false, caps: false, mods: 0, held: 0, repeat_at: 0, osd: .None, osd_until: 0, warned: 100, pinned: false, quit: false
+    }
+}
+
+// ---- Surfaces
+
+priv fn Shell.open(mut s: Shell, role: Role, output: u32, w: i32, h: i32) -> u64 needs { Os } {
+    let at: u64 = s.surfs.len()
+    for i in 0..s.surfs.len() { if !s.surfs[i].live { at = i; break } }
+    let slot: u32 = at.to_u32()
+    let wl: u32 = s.w.make(.Surface, slot)
+    s.w.req(s.compositor, 0, [wl])
+    let layer: u32 = s.w.make(.LayerSurface, slot)
+    s.w.begin(s.layers, 0)
+    s.w.word(layer)
+    s.w.word(wl)
+    s.w.word(output)
+    s.w.word(match role { .Bar | .Panel | .Bleed => 2, _ => 3 })
+    s.w.text(match role { .Bar => "marrow-bar", .Panel => "marrow-panel", .Osd => "marrow-level", .Popups => "marrow-notes", .Cat => "marrow-cat", .Bleed => "marrow-wound" })
+    s.w.end()
+    s.w.req(layer, 0, [if role == .Bar { 0 } else { w.to_u32() }, h.to_u32()])
+    // Edges: 1 top, 2 bottom, 4 left, 8 right. The panel takes all the height there is.
+    s.w.req(layer, 1, [match role { .Bar => 13, .Panel => 11, .Osd => 1, .Popups | .Bleed => 9, .Cat => 6 }])
+    match role {
+        .Bar => s.w.req(layer, 2, [BAR_REACH.to_u32()])
+        // The panel hangs from the bar itself, behind its teeth.
+        .Panel => {
+            s.w.req(layer, 3, [(-BAR_DRIP).to_u32(), PANEL_GAP.to_u32(), 12, 0])
+            s.w.req(layer, 4, [2])
+        }
+        .Osd => s.w.req(layer, 3, [OSD_TOP, 0, 0, 0])
+        .Popups => s.w.req(layer, 3, [POPUP_TOP, s.popup_gap(), 0, 0])
+        .Bleed => s.w.req(layer, 3, [(-BAR_DRIP).to_u32(), PANEL_GAP.to_u32(), 0, 0])
+        // At the edge of the screen itself, whatever else is there.
+        .Cat => s.w.req(layer, 2, [NONE])
+    }
+    // Drool hangs over windows, and what floats is over everything; clicks belong to what is below.
+    s.touch(wl, if role == .Bar { rect(0, 0, 32767, BAR_H) } else { Rect.NONE })
+    s.w.req(wl, 6, [])
+    // Pop-ups that come while the panel is open can be used without shutting it.
+    if s.grab != 0 && role is .Bar | .Popups {
+        s.w.req(s.grab, 0, [wl])
+        s.w.req(s.grab, 2, [])
+    }
+    let f: Surf = Surf {
+        role, live: true, output, wl, layer, buf: 0, fd: -1, w, h, ready: false, busy: false, stale: false, fresh: true, waits: false, turn: false
+        shown: 0, reach: 0, zones: [], runs: [], goal: [], born: s.now
+        meal: Meal { win: Rect.NONE, high: 0, x: 0.0, r: 1.0 }, photo: Photo.none(), speed: 1.0, coat: Coat.none(), trail: Trail.new(), cloth: Cloth.none()
+    }
+    if at < s.surfs.len() { s.surfs[at] = move f } else { s.surfs.push(move f) }
+    at
+}
+
+/// Limits where surface `wl` takes the pointer.
+priv fn Shell.touch(mut s: Shell, wl: u32, r: Rect) {
+    let area: u32 = s.w.make(.Region)
+    s.w.req(s.compositor, 1, [area])
+    if !r.is_empty() { s.w.req(area, 1, [r.x.to_u32(), r.y.to_u32(), r.w.to_u32(), r.h.to_u32()]) }
+    s.w.req(wl, 5, [area])
+    s.w.req(area, 0, [])
+    s.w.forget(area)
+}
+
+/// Pop-ups make room for the panel.
+priv fn Shell.popup_gap(s: Shell) -> u32 { if s.panel() is .Some(_) { (PANEL_W + PANEL_GAP * 2).to_u32() } else { 16 } }
+
+priv fn Shell.drop_buffer(mut s: Shell, i: u64) needs { Os } {
+    if s.surfs[i].buf != 0 {
+        s.w.req(s.surfs[i].buf, 0, [])
+        s.w.forget(s.surfs[i].buf)
+        let _ = Os.close(s.surfs[i].fd)
+    }
+    s.surfs[i].buf = 0
+    s.surfs[i].fd = -1
+    s.surfs[i].ready = false
+    s.surfs[i].busy = false
+    s.surfs[i].fresh = true
+}
+
+priv fn Shell.close_surf(mut s: Shell, i: u64) needs { Os } {
+    if !s.surfs[i].live { return }
+    if s.over == s.surfs[i].wl { s.over = NONE }
+    if s.on == s.surfs[i].wl { s.let_go() }
+    // A surface that vanishes from under the grab would end it, and shut the panel.
+    if s.grab != 0 && s.surfs[i].role is .Bar | .Popups {
+        s.w.req(s.grab, 1, [s.surfs[i].wl])
+        s.w.req(s.grab, 2, [])
+    }
+    s.end_photo(i)
+    s.end_cloth(i)
+    s.surfs[i].photo.done = false
+    s.surfs[i].coat = Coat.none()
+    s.surfs[i].trail = Trail.new()
+    s.w.req(s.surfs[i].layer, 7, [])
+    s.w.forget(s.surfs[i].layer)
+    s.drop_buffer(i)
+    s.w.req(s.surfs[i].wl, 0, [])
+    s.w.forget(s.surfs[i].wl)
+    s.surfs[i].live = false
+    s.surfs[i].zones = []
+    s.surfs[i].runs = []
+    s.surfs[i].goal = []
+}
+
+/// Nothing is pointed at any more.
+priv fn Shell.let_go(mut s: Shell) {
+    s.on = NONE
+    s.keyed = false
+    s.hover = .None
+    s.hover_arg = 0
+}
+
+priv fn Shell.find(s: Shell, role: Role) -> Option<u64> {
+    for i in 0..s.surfs.len() { if s.surfs[i].live && s.surfs[i].role == role { return .Some(i) } }
+    .None
+}
+
+/// The panel, unless it is on its way out.
+priv fn Shell.panel(s: Shell) -> Option<u64> { if s.closing != 0 { .None } else { s.find(.Panel) } }
+
+/// The icon in the bar that the panel hangs from.
+priv fn Shell.lit_icon(s: Shell) -> Part {
+    if s.panel() is .None { return .None }
+    let p: Part = s.m.ui.page.icon()
+    if p == .Battery && !s.m.st.battery.present { .Light } else { p }
+}
+
+/// A buffer over the `bytes` of memory behind `fd`, for surface `i`.
+priv fn Shell.share(mut s: Shell, fd: i32, bytes: i64, i: u64, w: u32, h: u32, stride: u32, format: u32) -> u32 needs { Os } {
+    s.w.flush()
+    let pool: u32 = s.w.make(.Pool)
+    s.w.req(s.shm, 0, [pool, bytes.to_u32()])
+    s.w.flush_with_fd(fd)
+    let buf: u32 = s.w.make(.Buffer, i.to_u32())
+    s.w.req(pool, 0, [buf, 0, w, h, stride, format])
+    s.w.req(pool, 1, [])
+    s.w.forget(pool)
+    buf
+}
+
+/// The compositor said how big the surface is: give it a buffer of that size.
+priv fn Shell.configure(mut s: Shell, i: u64, serial: u32, w: u32, h: u32) needs { Os, std.os.Libc } {
+    s.w.req(s.surfs[i].layer, 6, [serial])
+    let nw: i32 = if w == 0 { s.surfs[i].w } else { w.to_i32() }
+    let nh: i32 = if h == 0 { s.surfs[i].h } else { h.to_i32() }
+    if s.surfs[i].ready && nw == s.surfs[i].w && nh == s.surfs[i].h {
+        s.w.req(s.surfs[i].wl, 6, [])
+        return
+    }
+    s.drop_buffer(i)
+    if nw <= 0 || nh <= 0 || nw > 16384 || nh > 16384 { return }
+    let bytes: i64 = nw.to_i64() * nh.to_i64() * 4
+    let fd: i32 = Os.memfd_create(c"marrow", 1) ?? return
+    if (try Os.ftruncate(fd, bytes)).is_err() {
+        let _ = Os.close(fd)
+        return
+    }
+    let buf: u32 = s.share(fd, bytes, i, nw.to_u32(), nh.to_u32(), (nw * 4).to_u32(), 0)
+    s.surfs[i].buf = buf
+    s.surfs[i].fd = fd
+    s.surfs[i].trail.cat = .None
+    s.surfs[i].w = nw
+    s.surfs[i].h = nh
+    s.surfs[i].ready = true
+    s.surfs[i].fresh = true
+    s.surfs[i].shown = if s.surfs[i].role == .Panel { imin(40, nh) } else { nh }
+    s.refresh(i)
+}
+
+/// Moves `from` a frame's worth towards `to`, and lands on it once it is close.
+priv fn eased(from: f32, to: f32, dt: f32, close: f32) -> f32 {
+    let d: f32 = to - from
+    if d.abs() <= close { to } else { from + d * unit(dt * 20.0) }
+}
+
+/// Lays surface `i` out again, lets what moves move on a little, and paints exactly what differs
+/// from the picture already there.
+priv fn Shell.refresh(mut s: Shell, i: u64) needs { Os, std.os.Libc } {
+    if !s.surfs[i].live || !s.surfs[i].ready { return }
+    if s.surfs[i].busy || s.surfs[i].cloth.busy {
+        s.surfs[i].stale = true
+        return
+    }
+    s.surfs[i].stale = false
+    // After a callback a frame has passed; otherwise this is the first step of a motion.
+    let dt: f32 = if s.surfs[i].turn { 0.0078 } else { 0.004 }
+    s.surfs[i].turn = false
+    let role: Role = s.surfs[i].role
+    let wl: u32 = s.surfs[i].wl
+    let w: i32 = s.surfs[i].w
+    let h: i32 = s.surfs[i].h
+    let mine: bool = s.on == wl
+    let hover: Part = if mine { s.hover } else { .None }
+    let arg: u32 = if mine { s.hover_arg } else { 0 }
+    let zones: Vec<Zone> = []
+    let runs: Vec<Drip> = []
+    let dirty: Vec<Rect> = []
+    let moving: bool = false
+    let fresh: bool = s.surfs[i].fresh
+    let most: i32 = if fresh { h } else { s.surfs[i].shown }
+    // A button that is only an icon is named in the bar as well.
+    let hint: str = if role == .Bar && (mine || s.hover == .Use) { hint_for(s.m, s.hover, s.hover_arg) } else { "" }
+    match role {
+        .Bar => {
+            let to: f32 = s.m.st.workspace.to_f32()
+            // Over a longer way it jumps to the neighbour first: eyes between do not all open.
+            if (to - s.gaze).abs() > 1.5 { s.gaze = if to > s.gaze { to - 1.0 } else { to + 1.0 } }
+            s.gaze = eased(s.gaze, to, dt, 0.02)
+            moving = s.gaze != to
+            runs = s.surfs[i].runs.clone()
+            if runs.len() != s.surfs[i].goal.len() { runs = s.surfs[i].goal.clone() }
+            bar_zones(s.m.st, s.m.components, mut s.ty, w, hover, arg, hint, s.gaze, s.lit_icon(), mut zones)
+            for d in runs { zones.push(Zone { part: .Drip, arg: 0, r: drip_zone(d), sig: (d.len * 8.0).to_u32().to_u64() }) }
+        }
+        .Panel => {
+            let all: i32 = panel_zones(s.m, mut s.ty, hover, arg, mut zones)
+            if s.follow(wl, role, h, zones) {
+                hover = s.hover
+                arg = s.hover_arg
+                let _ = panel_zones(s.m, mut s.ty, hover, arg, mut zones)
+            }
+            let want: i32 = if s.closing != 0 { 0 } else { imin(all, h) }
+            s.scroll_to = imin(imax(0, all - h), imax(0, s.scroll_to))
+            if s.m.ui.scroll != s.scroll_to {
+                s.m.ui.scroll = eased(s.m.ui.scroll.to_f32(), s.scroll_to.to_f32(), dt, 2.0).round().to_i32()
+                let _ = panel_zones(s.m, mut s.ty, hover, arg, mut zones)
+                moving = s.m.ui.scroll != s.scroll_to
+            }
+            let was: i32 = s.surfs[i].shown
+            // It opens gently and bites shut.
+            let now: i32 = eased(was.to_f32(), want.to_f32(), if s.closing != 0 { dt * 1.5 } else { dt }, if s.closing != 0 { 24.0 } else { 2.0 }).round().to_i32()
+            if now != was {
+                // The jaw moves, and uncovers or clears what is between.
+                dirty.push(rect(0, imin(was, now) - JAW_H - 2, w, (was - now).abs() + JAW_H + 2))
+                s.surfs[i].shown = now
+            }
+            if now != want { moving = true } else if s.closing != 0 {
+                s.close_surf(i)
+                s.panel_gone()
+                if s.hypr.lively() { let _ = s.open(.Bleed, 0, PANEL_W, BLEED_H) }
+                return
+            }
+            if s.surfs[i].reach != want {
+                s.surfs[i].reach = want
+                s.touch(wl, rect(0, 0, w, want))
+            }
+        }
+        .Popups => {
+            let want: i32 = popup_zones(s.m, mut s.ty, hover, arg, mut zones)
+            if s.follow(wl, role, h, zones) {
+                hover = s.hover
+                arg = s.hover_arg
+                let _ = popup_zones(s.m, mut s.ty, hover, arg, mut zones)
+            }
+            if s.surfs[i].reach != want {
+                s.surfs[i].reach = want
+                s.touch(wl, rect(0, 0, w, want))
+            }
+        }
+        .Osd => {
+            let v: u64 = match s.osd { .Mic => level_sig(s.m.st.mic), .Light => s.m.st.light.to_u64(), .KeyLightStep => s.m.st.key_light.to_u64(), _ => level_sig(s.m.st.out) }
+            zones.push(Zone { part: s.osd, arg: 0, r: rect(0, 0, w, h), sig: v })
+        }
+        .Bleed => {
+            if fresh { s.surfs[i].born = s.now }
+            if s.age(i) >= WOUND_LIFE {
+                s.close_surf(i)
+                return
+            }
+            moving = true
+            dirty.push(rect(0, 0, w, h))
+        }
+        .Cat => {
+            // Nothing covers the window while its picture is being taken.
+            if !s.surfs[i].photo.done { return }
+            if fresh { s.surfs[i].born = s.now }
+            let age: f32 = s.cat_age(i)
+            if age >= CAT_LIFE {
+                s.close_surf(i)
+                return
+            }
+            moving = true
+            // With every frame of the screen, whatever its rate.
+            s.bend(i, age)
+            let m: Meal = s.surfs[i].meal
+            m.cat_changes(age, mut s.surfs[i].trail, mut dirty)
+            for d in 0..dirty.len() { dirty[d] = rect(dirty[d].x - m.den().x, dirty[d].y - m.den().y, dirty[d].w, dirty[d].h) }
+        }
+    }
+    if fresh { dirty.push(rect(0, 0, w, h)) } else { changed(s.surfs[i].zones, zones, mut dirty) }
+    s.surfs[i].fresh = false
+    s.surfs[i].zones = move zones
+    s.surfs[i].runs = move runs
+    for d in 0..dirty.len() { dirty[d] = dirty[d].cut(rect(0, 0, w, imax(most, s.surfs[i].shown))) }
+    merge(mut dirty)
+    let painted: bool = false
+    for d in dirty {
+        if d.is_empty() { continue }
+        s.paint(i, d, hover, arg, hint)
+        if !painted { s.w.req(wl, 1, [s.surfs[i].buf, 0, 0]) }
+        s.w.req(wl, 9, [d.x.to_u32(), d.y.to_u32(), d.w.to_u32(), d.h.to_u32()])
+        painted = true
+    }
+    if moving && !s.surfs[i].waits {
+        s.surfs[i].waits = true
+        s.w.req(wl, 3, [s.w.make(.Frame, i.to_u32())])
+    }
+    if painted || moving { s.w.req(wl, 6, []) }
+    if painted { s.surfs[i].busy = true }
+}
+
+/// Rows can move while the pointer rests. Answers whether something else lies under it now.
+priv fn Shell.follow(mut s: Shell, wl: u32, role: Role, h: i32, zones: [Zone]) -> bool {
+    if s.over != wl || s.on != wl || s.keyed || s.drag != .None { return false }
+    let (part, arg): (Part, u32) = if hit(zones, role, h + JAW_H, s.px, s.py) is .Some(z) { (z.part, z.arg) } else { (.None, 0) }
+    if part == s.hover && arg == s.hover_arg { return false }
+    s.hover = part
+    s.hover_arg = arg
+    true
+}
+
+/// Paints `r` a tile at a time and writes each tile straight into the shared file.
+priv fn Shell.paint(mut s: Shell, i: u64, r: Rect, hover: Part, arg: u32, hint: str) needs { Os, std.os.Libc } {
+    let w: i32 = s.surfs[i].w
+    let fd: i32 = s.surfs[i].fd
+    let shown: i32 = s.surfs[i].shown
+    let rows: i32 = imax(1, TILE.to_i32() / r.w)
+    let open: Part = s.lit_icon()
+    // The cat is drawn where it is on the screen.
+    let off: Rect = if s.surfs[i].role == .Cat { s.surfs[i].meal.den() } else { Rect.NONE }
+    let y: i32 = r.y
+    while y < r.bottom() {
+        let n: i32 = imin(rows, r.bottom() - y)
+        // A tile never straddles the end of what is there.
+        if y < shown && y + n > shown { n = shown - y }
+        s.cv.aim(rect(off.x + r.x, off.y + y, r.w, n))
+        if y < shown {
+            match s.surfs[i].role {
+                .Bar => draw_bar(mut s.cv, mut s.ty, s.m.st, s.m.components, s.surfs[i].zones, s.surfs[i].runs, w, s.gaze, open, hover, arg, hint)
+                .Panel => draw_panel(mut s.cv, mut s.ty, s.m, s.surfs[i].zones, w, shown, s.panel_x(), hover, arg)
+                .Popups => draw_popups(mut s.cv, mut s.ty, s.m, s.surfs[i].zones, hover, arg)
+                .Osd => draw_osd(mut s.cv, mut s.ty, s.m.st, s.osd, w, s.surfs[i].h)
+                .Cat => {
+                    let photo: Photo = std.mem.replace(mut s.surfs[i].photo, Photo.none())
+                    let coat: Coat = std.mem.replace(mut s.surfs[i].coat, Coat.none())
+                    let age: f32 = s.cat_age(i)
+                    s.cv.eater(s.surfs[i].meal, age, mut photo, mut coat)
+                    s.surfs[i].photo = move photo
+                    s.surfs[i].coat = move coat
+                }
+                .Bleed => s.cv.bleed(w, s.surfs[i].h, s.age(i), s.seed(i))
+            }
+        }
+        if r.w == w {
+            let _ = Os.write_px(fd, s.cv.px, (w * n).to_u64() * 4, y.to_i64() * w.to_i64() * 4) ?? 0
+        } else {
+            for k in 0..n {
+                let from: u64 = (k * r.w).to_u64()
+                let _ = Os.write_px(fd, s.cv.px.view_of()[from..from + r.w.to_u64()], r.w.to_u64() * 4, ((y + k).to_i64() * w.to_i64() + r.x.to_i64()) * 4) ?? 0
+            }
+        }
+        y += n
+    }
+}
+
+/// How long what was left in surface `i` has been there, in milliseconds.
+priv fn Shell.age(s: Shell, i: u64) -> f32 { (s.now - s.surfs[i].born).to_f32() / 1_000_000.0 }
+
+/// No two look the same, not even when they come together.
+priv fn Shell.seed(s: Shell, i: u64) -> u32 { ((s.surfs[i].born / 1_000_000) % 100_000).to_u32() + i.to_u32() * 977 }
+
+/// How far the cat in surface `i` has got, in milliseconds at the usual speed.
+priv fn Shell.cat_age(s: Shell, i: u64) -> f32 { s.age(i) * s.surfs[i].speed }
+
+/// What the settings file says now.
+priv fn Shell.ways(mut s: Shell) -> CatWays needs { Os } {
+    let (ways, wrong): (CatWays, Vec<str>) = cat_ways(read_settings(s.conf))
+    s.said = ""
+    for w in wrong { s.said.push(if s.said.is_empty() { w } else { "; $w" }) }
+    ways
+}
+
+/// Changes one of the cat's settings in the file, and says so.
+priv fn Shell.set_cat(mut s: Shell, name: str, value: str) needs { Os } {
+    if !write_settings(s.conf, with_cat(read_settings(s.conf), name, value)) {
+        s.sv.notify("Could not save the setting", "${s.conf} cannot be written.")
+        return
+    }
+    let ways: CatWays = s.ways()
+    s.hold_ends(ways.on)
+    s.sv.notify(if name == "spawn" { if ways.random { "The cat comes up anywhere" } else { "The cat stays in one place" } } else if ways.on { "The cat is back" } else { "The cat is gone" }, if name == "spawn" || ways.on { "" } else { "Windows close as they did before." })
+}
+
+/// For the picture of a closing window, Hyprland has to keep it in sight for a moment, not fade it
+/// out at once. This lives in the running compositor only, and is taken back with the cat.
+priv fn Shell.hold_ends(mut s: Shell, on: bool) needs { Os } {
+    if on == !s.ends.is_empty() { return }
+    if on {
+        s.ends = s.hypr.endings()
+        if !s.ends.is_empty() { s.hypr.hold_endings(s.ends) }
+    } else {
+        s.hypr.set_motions(s.ends)
+        s.ends = []
+    }
+}
+
+/// A cat comes for every window that has just closed, if anyone could see it there.
+priv fn Shell.feed(mut s: Shell) needs { Os } {
+    let shut: Vec<u64> = std.mem.replace(mut s.hypr.shut, [])
+    let seen: Vec<Win> = []
+    for a in shut { if s.hypr.take(a) is .Some(w) { if w.seen && w.at.w >= 120 && w.at.h >= 80 { seen.push(w) } } }
+    if seen.is_empty() || s.layers == 0 { return }
+    let ways: CatWays = s.ways()
+    s.hold_ends(ways.on)
+    if !ways.on || !s.hypr.lively() { return }
+    for w in seen {
+        let many: u64 = 0
+        for f in s.surfs { if f.live && f.role == .Cat { many += 1 } }
+        if many >= MOST_CATS { return }
+        let (left, top, wide, high, out): (i32, i32, i32, i32, u32) = match s.hypr.screen(w) {
+            .Some(m) => (m.x, m.y, m.w, m.h, s.output(m.name) ?? continue)
+            .None => continue
+        }
+        let win: Rect = rect(w.at.x - left, w.at.y - top, w.at.w, w.at.h).cut(rect(0, 0, wide, high))
+        if win.is_empty() { continue }
+        let r: f32 = CAT_R * ways.size
+        // It does not hang over the edge of the screen.
+        let room: f32 = fmax(0.0, wide.to_f32() - 3.1 * r)
+        let along: f32 = if ways.random { hash01(s.surfs.len().to_i32() + many.to_i32(), 13, (s.now / 1_000_003 % 1_000_000).to_u32()) } else { ways.position / 100.0 }
+        let m: Meal = Meal { win, high, x: (wide.to_f32() - room) * 0.5 + along * room, r }
+        let den: Rect = m.den()
+        let i: u64 = s.open(.Cat, out, den.w, den.h)
+        s.w.req(s.surfs[i].layer, 3, [0, 0, 0, den.x.to_u32()])
+        s.surfs[i].speed = ways.speed
+        s.surfs[i].meal = m
+        if s.camera == 0 {
+            s.surfs[i].photo.done = true
+            s.lay(i)
+            continue
+        }
+        s.surfs[i].photo.frame = s.w.make(.Photo, i.to_u32())
+        s.w.req(s.camera, 1, [s.surfs[i].photo.frame, 0, out, win.x.to_u32(), win.y.to_u32(), win.w.to_u32(), win.h.to_u32()])
+    }
+}
+
+/// The compositor says what the picture will be like, and later that it has been taken.
+priv fn Shell.photo_event(mut s: Shell, i: u64, mut e: Event, b: [u8]) needs { Os } {
+    if i >= s.surfs.len() || s.surfs[i].photo.frame != e.id { return }
+    let good: bool = true
+    match e.op {
+        0 => {
+            let (format, w, h, stride): (u32, u32, u32, u32) = (e.u32(b), e.u32(b), e.u32(b), e.u32(b))
+            // Four bytes for each pixel, red first or blue first; nothing else is worth reading.
+            s.surfs[i].photo.swap = format is 0x34324241 | 0x34324258
+            good = (format < 2 || s.surfs[i].photo.swap) && w > 0 && h > 0 && w <= 16384 && h <= 16384 && stride >= w * 4 && s.surfs[i].photo.buf == 0
+            let size: i64 = stride.to_i64() * h.to_i64()
+            let fd: i32 = if good { Os.memfd_create(c"marrow-photo", 1) ?? -1 } else { -1 }
+            if fd >= 0 {
+                s.surfs[i].photo.fd = fd
+                s.surfs[i].photo.w = w.to_i32()
+                s.surfs[i].photo.h = h.to_i32()
+                s.surfs[i].photo.stride = stride.to_i32()
+            }
+            if fd < 0 || (try Os.ftruncate(fd, size)).is_err() { good = false } else {
+                let buf: u32 = s.share(fd, size, i, w, h, stride, format)
+                s.surfs[i].photo.buf = buf
+                s.w.req(e.id, 0, [buf])
+            }
+        }
+        1 => { s.surfs[i].photo.flip = e.u32(b) & 1 != 0 }
+        2 => {
+            s.take_photo(i)
+        }
+        3 => { good = false }
+        _ => {}
+    }
+    if !good {
+        s.surfs[i].photo.develop(false)
+        s.end_photo(i)
+        s.lay(i)
+    }
+    if s.surfs[i].photo.done { s.surfs[i].stale = true }
+}
+
+/// The picture is there. The compositor shows it as it is for now; to bend it there has to be a
+/// mapping of it, or of a copy a quarter as large.
+priv fn Shell.take_photo(mut s: Shell, i: u64) needs { Os } {
+    let (fd, w, h, stride): (i32, i32, i32, i32) = (s.surfs[i].photo.fd, s.surfs[i].photo.w, s.surfs[i].photo.h, s.surfs[i].photo.stride)
+    // Without what it says about how much shines through.
+    let format: u32 = if s.surfs[i].photo.swap { 0x34324258 } else { 1 }
+    s.surfs[i].photo.show = s.share(fd, stride.to_i64() * h.to_i64(), i, w.to_u32(), h.to_u32(), stride.to_u32(), format)
+    let flip: bool = s.surfs[i].photo.flip
+    s.surfs[i].photo.develop(true)
+    s.end_photo(i)
+    s.lay(i)
+    let wl: u32 = s.surfs[i].cloth.wl
+    if wl == 0 { return }
+    // Turned over, if it was taken that way.
+    if flip { s.w.req(wl, 7, [6]) }
+    s.w.req(wl, 1, [s.surfs[i].photo.show, 0, 0])
+    s.w.req(wl, 9, [0, 0, w.to_u32(), h.to_u32()])
+    s.place(i, s.surfs[i].meal.win)
+    s.w.req(wl, 6, [])
+    if s.surfs[i].meal.zoom() == 2 { s.surfs[i].photo.halve() }
+}
+
+/// Makes the surface for the window, below the cat's.
+priv fn Shell.lay(mut s: Shell, i: u64) {
+    if s.subs == 0 || s.views == 0 { return }
+    let wl: u32 = s.w.make(.Surface, i.to_u32())
+    s.w.req(s.compositor, 0, [wl])
+    let sub: u32 = s.w.make(.Quiet)
+    s.w.req(s.subs, 1, [sub, wl, s.surfs[i].wl])
+    s.w.req(sub, 3, [s.surfs[i].wl])
+    let view: u32 = s.w.make(.Quiet)
+    s.w.req(s.views, 1, [view, wl])
+    s.touch(wl, Rect.NONE)
+    s.surfs[i].cloth = Cloth { wl, sub, view, buf: 0, map: 0, w: 0, h: 0, busy: false }
+}
+
+/// The window's surface covers `r` of the screen from now on, whatever the size of its buffer.
+priv fn Shell.place(mut s: Shell, i: u64, r: Rect) {
+    let den: Rect = s.surfs[i].meal.den()
+    s.w.req(s.surfs[i].cloth.sub, 1, [(r.x - den.x).to_u32(), (r.y - den.y).to_u32()])
+    s.w.req(s.surfs[i].cloth.view, 2, [r.w.to_u32(), r.h.to_u32()])
+}
+
+/// Paints what moved of the window. It shows together with the next frame of the cat.
+priv fn Shell.bend(mut s: Shell, i: u64, age: f32) needs { Os } {
+    let wl: u32 = s.surfs[i].cloth.wl
+    if wl == 0 || (!bends(age) && s.surfs[i].photo.show != 0) { return }
+    if gone(age) {
+        s.w.req(wl, 1, [0, 0, 0])
+        s.w.req(wl, 6, [])
+        s.end_cloth(i)
+        return
+    }
+    let m: Meal = s.surfs[i].meal
+    let (all, zoom): (Rect, i32) = (m.cloth(), m.zoom())
+    let first: bool = s.surfs[i].cloth.buf == 0
+    if first {
+        let bytes: i64 = all.w.to_i64() * all.h.to_i64() * 4
+        let fd: i32 = Os.memfd_create(c"marrow-cloth", 1) ?? return
+        let at: u64 = if (try Os.ftruncate(fd, bytes)).is_ok() { map(fd, bytes.to_u64(), true) } else { 0 }
+        if at != 0 { s.surfs[i].cloth.buf = s.share(fd, bytes, i, all.w.to_u32(), all.h.to_u32(), (all.w * 4).to_u32(), 0) }
+        let _ = Os.close(fd)
+        if at == 0 { return }
+        s.surfs[i].cloth.map = at
+        s.surfs[i].cloth.w = all.w
+        s.surfs[i].cloth.h = all.h
+        s.w.req(wl, 7, [0])
+        s.place(i, rect(all.x * zoom, all.y * zoom, all.w * zoom, all.h * zoom))
+    }
+    let dirty: Vec<Rect> = []
+    m.window_changes(age, mut s.surfs[i].trail, mut dirty)
+    if dirty.is_empty() { return }
+    let to: u64 = s.surfs[i].cloth.map
+    let photo: Photo = std.mem.replace(mut s.surfs[i].photo, Photo.none())
+    s.w.req(wl, 1, [s.surfs[i].cloth.buf, 0, 0])
+    for d in dirty {
+        let rows: i32 = imax(1, TILE.to_i32() / d.w)
+        let y: i32 = d.y
+        while y < d.bottom() {
+            let n: i32 = imin(rows, d.bottom() - y)
+            s.cv.aim(rect(d.x, y, d.w, n))
+            s.cv.window(m, age, mut photo, zoom)
+            for k in 0..n {
+                let from: u64 = (k * d.w).to_u64()
+                let _ = Os.copy_out(to + (((y + k - all.y) * all.w + d.x - all.x).to_u64() * 4), s.cv.px.view_of()[from..from + d.w.to_u64()], d.w.to_u64() * 4)
+            }
+            y += n
+        }
+        s.w.req(wl, 9, [(d.x - all.x).to_u32(), (d.y - all.y).to_u32(), d.w.to_u32(), d.h.to_u32()])
+    }
+    if first { s.w.req(wl, 9, [0, 0, all.w.to_u32(), all.h.to_u32()]) }
+    s.surfs[i].photo = move photo
+    s.surfs[i].cloth.busy = true
+    s.w.req(wl, 6, [])
+    // The picture itself is not shown any more.
+    if first && s.surfs[i].photo.show != 0 {
+        s.w.req(s.surfs[i].photo.show, 0, [])
+        s.w.forget(s.surfs[i].photo.show)
+        s.surfs[i].photo.show = 0
+    }
+}
+
+/// Nothing is left of the window, or it is not needed any more.
+priv fn Shell.end_cloth(mut s: Shell, i: u64) needs { Os } {
+    let c: Cloth = std.mem.replace(mut s.surfs[i].cloth, Cloth.none())
+    if c.map != 0 { let _ = Os.munmap(c.map, (c.w * c.h).to_u64() * 4) }
+    if c.buf != 0 {
+        s.w.req(c.buf, 0, [])
+        s.w.forget(c.buf)
+    }
+    if c.wl != 0 { for id in [c.view, c.sub, c.wl] {
+        s.w.req(id, 0, [])
+        s.w.forget(id)
+    } }
+    if s.surfs[i].photo.show != 0 {
+        s.w.req(s.surfs[i].photo.show, 0, [])
+        s.w.forget(s.surfs[i].photo.show)
+    }
+    s.surfs[i].photo.burn()
+    s.surfs[i].photo.done = true
+}
+
+/// Lets go of what the compositor needed to take the picture; the picture itself stays.
+priv fn Shell.end_photo(mut s: Shell, i: u64) {
+    if s.surfs[i].photo.frame != 0 {
+        s.w.req(s.surfs[i].photo.frame, 1, [])
+        s.w.forget(s.surfs[i].photo.frame)
+    }
+    if s.surfs[i].photo.buf != 0 {
+        s.w.req(s.surfs[i].photo.buf, 0, [])
+        s.w.forget(s.surfs[i].photo.buf)
+    }
+    s.surfs[i].photo.frame = 0
+    s.surfs[i].photo.buf = 0
+}
+
+/// The screen Hyprland calls `name`. With only one there is no need to know.
+priv fn Shell.output(s: Shell, name: str) -> Option<u32> {
+    for (_name, id, called) in s.outputs { if called == name { return .Some(id) } }
+    if s.outputs.len() == 1 { .Some(s.outputs[0].1) } else { .None }
+}
+
+/// Where the panel starts on its screen, so that its teeth continue the bar's.
+priv fn Shell.panel_x(s: Shell) -> i32 {
+    for f in s.surfs { if f.live && f.role == .Bar { return f.w - PANEL_GAP - PANEL_W } }
+    0
+}
+
+priv fn Shell.refresh_all(mut s: Shell) needs { Os, std.os.Libc } {
+    s.news = false
+    s.m.st.unread = s.m.notes.unread()
+    s.m.st.quiet = s.m.notes.quiet
+    s.m.ui.keyed = s.keyed
+    let open: Option<u64> = if s.panel() is .Some(_) { s.m.opened() } else { .None }
+    for i in 0..s.m.components.len() { s.m.components[i].lit = open == .Some(i) }
+    let pops: bool = !s.m.notes.popups().is_empty()
+    match s.find(.Popups) {
+        .Some(i) => if !pops { s.close_surf(i) }
+        .None => if pops && s.layers != 0 { let _ = s.open(.Popups, 0, POPUP_W, POPUP_H) }
+    }
+    for i in 0..s.surfs.len() { s.refresh(i) }
+}
+
+/// Says in the bar what the thing under the pointer is and does, where a tooltip would need a
+/// window of its own.
+pub fn hint_for(m: Model, hover: Part, arg: u32) -> str {
+    let st: view State = m.st
+    match hover {
+        .Speaker => if st.out.muted { "${st.out.name}: muted. Right-click to unmute" } else { "${st.out.name}: ${st.out.percent()}%. Scroll to change, right-click to mute" }
+        .Mic => if st.mic.muted { "${st.mic.name}: muted. Right-click to unmute" } else { "${st.mic.name}: ${st.mic.percent()}%. Right-click to mute" }
+        .Light => "Screen: ${st.light}%. Scroll to change"
+        .Wifi => if m.wf.gone { "NetworkManager is not running" } else if st.wired { "Connected by cable" } else if !st.wifi_on { "Wi-Fi is off" } else if st.wifi.is_empty() { "Wi-Fi is not connected" } else { "${st.wifi}, signal ${st.wifi_strength}%" }
+        .Bluetooth => if !st.bt_on { "Bluetooth is off" } else if st.bt.is_empty() { "Bluetooth is on, nothing connected" } else { "${st.bt} is connected" }
+        .Battery => if st.battery.minutes == 0 { "Battery: ${st.battery.percent}%" } else if st.battery.charge == .Charging { "Full in ${span_text(st.battery.minutes)}" } else { "${span_text(st.battery.minutes)} of battery left" }
+        .Bell => if st.quiet { "Pop-ups are off. Right-click to allow them" } else if st.unread == 0 { "No new notifications" } else if st.unread == 1 { "1 new notification" } else { "${st.unread} new notifications" }
+        .Cpu => "Each thread of drool is one processor core: the longer, the busier"
+        .Component => if m.components.get_view(arg.to_u64()) is .Some(c) { if c.now.text.is_empty() { c.title.clone() } else { "${c.title}: ${c.now.text}" } } else { "" }
+        .Use => if m.opened() is .Some(i) {
+            if m.components[i].now.rows.get_view(arg.to_u64()) is .Some(w) { if w.shape == .Button && w.icon != 0 { w.name.clone() } else { "" } } else { "" }
+        } else { "" }
+        .Number => "Workspace ${st.workspace}. Scroll to move, right-click for the shell's shortcuts"
+        _ => ""
+    }
+}
+
+// ---- The panel
+
+priv fn Shell.enter_page(mut s: Shell, p: Page, who: str) needs { Os } {
+    s.m.ui.page = p
+    s.m.ui.component = who.clone()
+    s.m.ui.pick = ""
+    s.m.ui.field = ""
+    s.m.ui.reveal = false
+    s.m.ui.scroll = 0
+    s.scroll_to = 0
+    match p {
+        .Sound => {
+            s.m.au.detailed = true
+            if s.m.au.fd >= 0 { s.m.au.ask_all() }
+        }
+        .Wifi => {
+            s.sv.ask_network()
+            s.sv.open_wifi(mut s.m.wf, s.now)
+        }
+        .Bluetooth => s.sv.open_blue(mut s.m.bl, s.now)
+        .Power => {
+            s.hw.read_battery(mut s.m.st)
+            s.hw.read_lights(mut s.m.st)
+            s.hw.read_key_light(mut s.m.st)
+        }
+        .Notices => s.m.notes.show_list()
+        .Keys => s.load_binds()
+        .Component => s.tell_open("open")
+    }
+}
+
+priv fn Shell.leave_page(mut s: Shell) needs { Os } {
+    match s.m.ui.page {
+        .Sound => s.m.au.forget()
+        .Wifi => s.sv.close_wifi(mut s.m.wf)
+        .Bluetooth => s.sv.close_blue(mut s.m.bl)
+        .Keys => { s.m.keys.binds = [] }
+        .Component => s.tell_open("close")
+        _ => {}
+    }
+    s.m.ui.field = ""
+}
+
+/// Lets the panel shut. What it held goes once it has.
+priv fn Shell.close_panel(mut s: Shell) needs { Os } {
+    if s.panel() is .None { return }
+    s.closing = s.now
+    s.news = true
+    if s.grab != 0 {
+        s.w.req(s.grab, 3, [])
+        s.w.forget(s.grab)
+        s.grab = 0
+    }
+    if s.keyboard != 0 {
+        s.w.req(s.keyboard, 0, [])
+        s.w.forget(s.keyboard)
+        s.keyboard = 0
+    }
+    s.let_go()
+    s.drag = .None
+    s.held = 0
+    if s.map_fd >= 0 { let _ = Os.close(s.map_fd) }
+    s.map_fd = -1
+    s.map = Keymap.new()
+    if s.find(.Popups) is .Some(i) { s.w.req(s.surfs[i].layer, 3, [POPUP_TOP, s.popup_gap(), 0, 0]); s.w.req(s.surfs[i].wl, 6, []) }
+}
+
+/// A closed panel leaves nothing behind: its letters, lists and heap all go back.
+priv fn Shell.panel_gone(mut s: Shell) needs { Os } {
+    s.closing = 0
+    s.leave_page()
+    s.ty.forget()
+    let _ = Os.malloc_trim(0)
+}
+
+/// Shows section `p`, or shuts the panel when that is what it shows.
+priv fn Shell.toggle(mut s: Shell, p: Page, who: str = "") needs { Os } {
+    s.news = true
+    if s.panel() is .Some(_) {
+        if s.m.ui.page == p && s.m.ui.component == who { s.close_panel() } else {
+            s.leave_page()
+            s.enter_page(p, who)
+            s.let_go()
+        }
+        return
+    }
+    if s.layers == 0 { return }
+    // Asked for again on its way out, it goes at once.
+    if s.find(.Panel) is .Some(i) {
+        s.close_surf(i)
+        s.panel_gone()
+    }
+    if s.seat != 0 {
+        s.keyboard = s.w.make(.Keyboard)
+        s.w.req(s.seat, 1, [s.keyboard])
+    }
+    s.enter_page(p, who)
+    let at: u64 = s.open(.Panel, 0, PANEL_W, 0)
+    if s.grabs != 0 {
+        s.grab = s.w.make(.Grab)
+        s.w.req(s.grabs, 0, [s.grab])
+        s.w.req(s.grab, 0, [s.surfs[at].wl])
+        for i in 0..s.surfs.len() { if s.surfs[i].live && s.surfs[i].role is .Bar | .Popups { s.w.req(s.grab, 0, [s.surfs[i].wl]) } }
+        s.w.req(s.grab, 2, [])
+    }
+    if s.find(.Popups) is .Some(i) { s.w.req(s.surfs[i].layer, 3, [POPUP_TOP, s.popup_gap(), 0, 0]); s.w.req(s.surfs[i].wl, 6, []) }
+}
+
+priv fn Shell.load_binds(mut s: Shell) needs { Os } {
+    let b: std.bytes.Bytes = s.hypr.ask("j/binds")
+    s.m.keys.load(b)
+}
+
+/// Turns shortcut `at` off, or on again. Off is Hyprland forgetting it; on is a config reload,
+/// after which whatever else is off is taken out again.
+priv fn Shell.toggle_bind(mut s: Shell, at: u64) needs { Os } {
+    if at >= s.m.keys.binds.len() { return }
+    let combo: str = s.m.keys.binds[at].combo.clone()
+    if s.m.keys.is_off(combo) {
+        let rest: Vec<(str, str)> = []
+        for (c, does) in s.m.keys.off { if c != combo { rest.push((c.clone(), does.clone())) } }
+        s.m.keys.off = move rest
+        let _ = s.hypr.ask("reload")
+        // `configreloaded` arrives next and applies what is left.
+    } else {
+        s.m.keys.off.push((combo.clone(), s.m.keys.binds[at].text.clone()))
+        s.unbind(combo)
+    }
+}
+
+priv fn Shell.unbind(s: Shell, combo: str) needs { Os } {
+    let _ = s.hypr.ask("eval hl.unbind(\"${combo.replace("\\", "\\\\").replace("\"", "\\\"")}\")")
+}
+
+/// Hyprland would slide and scale marrow's surfaces in by itself, away from the bar they hang from.
+/// This rule lives in the running compositor only, and names nobody else's windows.
+priv fn Shell.hold_still(s: Shell) needs { Os } {
+    let _ = s.hypr.ask("eval hl.layer_rule({match = {namespace = \"^marrow-.*$\"}, no_anim = true})")
+}
+
+/// Hyprland has just forgotten everything that was done to it.
+priv fn Shell.after_reload(mut s: Shell) needs { Os } {
+    s.hold_still()
+    s.ends = []
+    s.hold_ends(s.ways().on)
+    for (c, _does) in s.m.keys.off.clone() { s.unbind(c) }
+    if s.panel() is .Some(_) && s.m.ui.page == .Keys { s.load_binds() }
+}
+
+// ---- Actions
+
+priv fn Shell.show_level(mut s: Shell, what: Part) needs { Os } {
+    s.osd = what
+    s.osd_until = s.now + 1_200_000_000
+    if s.find(.Osd) is .None && s.layers != 0 { let _ = s.open(.Osd, 0, OSD_W, OSD_H) }
+}
+
+/// Runs a named action. Answers whether there is one by that name.
+pub fn Shell.act(mut s: Shell, name: str) -> bool needs { Os } {
+    s.news = true
+    match name {
+        "sound" => s.toggle(.Sound)
+        "wifi" => s.toggle(.Wifi)
+        "bluetooth" => s.toggle(.Bluetooth)
+        "power" => s.toggle(.Power)
+        "notifications" => s.toggle(.Notices)
+        "shortcuts" => s.toggle(.Keys)
+        "volume-up" => { s.step_volume(1); s.show_level(.Speaker) }
+        "volume-down" => { s.step_volume(-1); s.show_level(.Speaker) }
+        "mute" => { s.m.au.mute_out(mut s.m.st, !s.m.st.out.muted); s.show_level(.Speaker) }
+        "mic-mute" => { s.m.au.mute_mic(mut s.m.st, !s.m.st.mic.muted); s.show_level(.Mic) }
+        "light-up" => { s.step_light(1); s.show_level(.Light) }
+        "light-down" => { s.step_light(-1); s.show_level(.Light) }
+        "key-light-up" => { s.step_key_light(1); s.show_level(.KeyLightStep) }
+        "key-light-down" => { s.step_key_light(-1); s.show_level(.KeyLightStep) }
+        "quiet" => s.set_quiet(!s.m.notes.quiet)
+        "profile" => s.sv.set_profile(mut s.m.st, s.m.st.profile % 3 + 1)
+        "cat" => s.set_cat("enabled", if s.ways().on { "off" } else { "on" })
+        "cat-spawn" => s.set_cat("spawn", if s.ways().random { "fixed" } else { "random" })
+        "close" => s.close_panel()
+        "quit" => { s.quit = true }
+        _ => return s.ask_component(name)
+    }
+    true
+}
+
+/// `music` shows or hides a component's section, and `music next` presses what is called that in it.
+priv fn Shell.ask_component(mut s: Shell, words: str) -> bool needs { Os } {
+    let cut: u64 = words.find(" ") ?? words.len()
+    let who: str = words[0..cut].clone()
+    let what: str = words[cut..].trim().clone()
+    for i in 0..s.m.components.len() {
+        if !s.m.components[i].here() || s.m.components[i].id != who { continue }
+        if what.is_empty() {
+            s.toggle(.Component, who)
+            return true
+        }
+        let .Some(id) = s.m.components[i].named(what) else { return false }
+        s.m.components[i].send("click\t$id")
+        return true
+    }
+    false
+}
+
+/// Says something to the component whose section is in the panel.
+priv fn Shell.tell_open(mut s: Shell, line: str) needs { Os } { if s.m.opened() is .Some(i) { s.m.components[i].send(line) } }
+
+/// The name of widget `at` in the section that is open.
+priv fn Shell.widget(s: Shell, at: u32) -> str {
+    let i: u64 = s.m.opened() ?? return ""
+    if at.to_u64() < s.m.components[i].now.rows.len() { s.m.components[i].now.rows[at.to_u64()].id.clone() } else { "" }
+}
+
+/// Sets level `at` of the open section here at once, and lets its component know.
+priv fn Shell.slide_to(mut s: Shell, at: u32, v: i32) needs { Os } {
+    let i: u64 = s.m.opened() ?? return
+    let k: u64 = at.to_u64()
+    if k >= s.m.components[i].now.rows.len() { return }
+    let to: u32 = imin(1000, imax(0, v)).to_u32()
+    if s.m.components[i].now.rows[k].value == to { return }
+    s.m.components[i].now.rows[k].value = to
+    let id: str = s.widget(at)
+    s.m.components[i].send("set\t$id\t$to")
+}
+
+/// A component knocks.
+priv fn Shell.welcome(mut s: Shell) needs { Os } {
+    let fd: i32 = Os.accept4(s.door, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK) ?? return
+    if s.m.components.len() >= MOST_COMPONENTS { let _ = Os.close(fd) } else { s.m.components.push(Component.new(fd)) }
+}
+
+priv fn Shell.hear(mut s: Shell, i: u64) needs { Os } {
+    let others: Vec<str> = []
+    for j in 0..s.m.components.len() { if j != i && s.m.components[j].here() { others.push(s.m.components[j].id.clone()) } }
+    let held: str = if s.drag == .Slide && s.m.opened() == .Some(i) { s.widget(s.drag_arg) } else { "" }
+    if s.m.components[i].pump(others, held) { s.news = true }
+    // What was under the pointer may be something else now; it is not what was being dragged.
+    if !held.is_empty() && s.widget(s.drag_arg) != held { s.drag = .None }
+}
+
+/// Lets go of components that hung up, once the panel no longer shows them.
+priv fn Shell.sweep(mut s: Shell) needs { Os } {
+    let i: u64 = 0
+    while i < s.m.components.len() {
+        if !s.m.components[i].gone {
+            i += 1
+            continue
+        }
+        if s.m.opened() == .Some(i) && s.find(.Panel) is .Some(_) {
+            s.close_panel()
+            i += 1
+            continue
+        }
+        let _ = try s.m.components.remove(i)
+        if s.hover == .Component { s.let_go() }
+        s.news = true
+    }
+}
+
+/// Holds pop-ups back. What is urgent still comes through; everything else waits in the list.
+priv fn Shell.set_quiet(mut s: Shell, on: bool) {
+    s.m.notes.quiet = on
+    if on { for i in 0..s.m.notes.all.len() { if s.m.notes.all[i].urgency < 2 { s.m.notes.all[i].until = 0 } } }
+}
+
+/// Two percent a step, one below ten, and never past 100%.
+pub fn stepped(level: u32, dir: i32) -> u32 {
+    let pct: i32 = ((level * 100 + 32768) / FULL).to_i32()
+    let by: i32 = if pct < 10 || (pct == 10 && dir < 0) { 1 } else { 2 }
+    (imin(100, imax(0, pct + by * dir)).to_u32() * FULL + 50) / 100
+}
+
+priv fn Shell.step_volume(mut s: Shell, dir: i32) needs { Os } {
+    if !s.m.st.out.known { return }
+    if dir > 0 && s.m.st.out.muted { s.m.au.mute_out(mut s.m.st, false) }
+    s.m.au.set_out(mut s.m.st, stepped(s.m.st.out.level, dir))
+}
+
+priv fn Shell.step_mic(mut s: Shell, dir: i32) needs { Os } {
+    if s.m.st.mic.known { s.m.au.set_mic(mut s.m.st, stepped(s.m.st.mic.level, dir)) }
+}
+
+priv fn Shell.step_program(mut s: Shell, listens: bool, at: u64, dir: i32) needs { Os } {
+    let level: u32 = if listens { if at < s.m.au.recorders.len() { s.m.au.recorders[at].level } else { return } } else if at < s.m.au.streams.len() { s.m.au.streams[at].level } else { return }
+    s.m.au.set_program(listens, at, stepped(level, dir))
+}
+
+priv fn Shell.step_light(mut s: Shell, dir: i32) needs { Os } { s.set_light(s.m.st.light.to_i32() + dir * 5) }
+
+priv fn Shell.set_light(mut s: Shell, percent: i32) needs { Os } {
+    if !s.m.st.has_light { return }
+    let to: u32 = imin(100, imax(1, percent)).to_u32()
+    if to == s.m.st.light { return }
+    s.m.st.light = to
+    s.sv.set_light("backlight", s.hw.light, s.hw.light_raw(to))
+}
+
+/// From where it is now, not from where it was when last asked.
+priv fn Shell.step_key_light(mut s: Shell, dir: i32) needs { Os } {
+    s.hw.read_key_light(mut s.m.st)
+    s.set_key_light(s.m.st.key_light.to_i32() + dir)
+}
+
+priv fn Shell.set_key_light(mut s: Shell, level: i32) needs { Os } {
+    if s.m.st.key_light_max == 0 { return }
+    s.m.st.key_light = imin(s.m.st.key_light_max.to_i32(), imax(0, level)).to_u32()
+    s.sv.set_light("leds", s.hw.key_light, s.m.st.key_light)
+}
+
+// ---- Pointer
+
+priv fn Shell.surf_at(s: Shell, wl: u32) -> Option<u64> {
+    for i in 0..s.surfs.len() { if s.surfs[i].live && s.surfs[i].wl == wl { return .Some(i) } }
+    .None
+}
+
+/// Follows the pointer to where it is now. However many steps it took, this runs once.
+priv fn Shell.point(mut s: Shell) needs { Os } {
+    s.moved = false
+    if s.drag != .None {
+        s.pour(s.drag, s.drag_arg)
+        s.news = true
+        return
+    }
+    let .Some(i) = s.surf_at(s.over) else { return }
+    let role: Role = s.surfs[i].role
+    let part: Part = .None
+    let arg: u32 = 0
+    if hit(s.surfs[i].zones, role, s.surfs[i].shown, s.px, s.py) is .Some(z) { part = z.part; arg = z.arg }
+    // A zone's argument is not always a reason to call it another place.
+    if role == .Bar && !(part is .Eye | .Component) { arg = 0 }
+    if role == .Panel { s.look() }
+    if part == s.hover && arg == s.hover_arg && s.on == s.over && !s.keyed { return }
+    s.on = s.over
+    s.keyed = false
+    s.hover = part
+    s.hover_arg = arg
+    s.news = true
+    if s.cursor != 0 { s.w.req(s.cursor, 1, [s.w.obj(s.pointer).arg, if clickable(part) { 4 } else if part is .Field | .Line { 9 } else { 1 }]) }
+}
+
+/// The zone under a point, if there is one there to be used.
+priv fn hit(zones: [Zone], role: Role, shown: i32, x: i32, y: i32) -> Option<Zone> {
+    // The jaw covers what is behind it.
+    if role == .Panel && y >= shown - JAW_H { return .None }
+    let at: Option<Zone> = .None
+    for z in zones { if z.r.has(x, y) && !(z.part is .Drip | .Level) { at = .Some(z) } }
+    at
+}
+
+/// The face, where there is one, keeps an eye on the pointer.
+priv fn Shell.look(mut s: Shell) {
+    let .Some(i) = s.panel() else { return }
+    for z in s.surfs[i].zones {
+        if z.part != .Face || z.arg != 1 { continue }
+        let lx: i32 = imin(8, imax(-8, (s.px - z.r.x - z.r.w / 2) / 16))
+        let ly: i32 = imin(8, imax(-8, (s.py - z.r.y - z.r.h / 2) / 16))
+        if lx != s.m.ui.lx || ly != s.m.ui.ly { s.news = true }
+        s.m.ui.lx = lx
+        s.m.ui.ly = ly
+    }
+}
+
+priv fn clickable(p: Part) -> bool {
+    !(p is .None | .Back | .Title | .Clock | .Head | .Supply | .Cpu | .Memory | .Swap | .Layout | .Number | .Level | .Drip | .Label | .Say | .Note | .Face | .Field | .Plain | .Line)
+}
+
+/// Sets a level to where the pointer is along its gutter.
+priv fn Shell.pour(mut s: Shell, part: Part, arg: u32) needs { Os } {
+    let .Some(i) = s.panel() else { return }
+    for z in s.surfs[i].zones.clone() {
+        if z.part != part || z.arg != arg { continue }
+        let f: f32 = along(z.r, s.px)
+        let v: u32 = (f * 65536.0).to_u32()
+        match part {
+            .OutLevel => {
+                if s.m.st.out.muted { s.m.au.mute_out(mut s.m.st, false) }
+                if v != s.m.st.out.level { s.m.au.set_out(mut s.m.st, v) }
+            }
+            .MicLevel => {
+                if s.m.st.mic.muted { s.m.au.mute_mic(mut s.m.st, false) }
+                if v != s.m.st.mic.level { s.m.au.set_mic(mut s.m.st, v) }
+            }
+            .AppLevel => s.m.au.set_program(false, arg.to_u64(), v)
+            .RecLevel => s.m.au.set_program(true, arg.to_u64(), v)
+            .LightLevel => s.set_light((f * 100.0 + 0.5).to_i32())
+            .Slide => s.slide_to(arg, (f * 1000.0 + 0.5).to_i32())
+            _ => {}
+        }
+        return
+    }
+}
+
+/// The note the zone with this argument belongs to.
+priv fn Shell.note_id(s: Shell, at: u32) -> u32 { if at.to_u64() < s.m.notes.all.len() { s.m.notes.all[at.to_u64()].id } else { 0 } }
+
+priv fn Shell.click(mut s: Shell, button: u32) needs { Os } {
+    let right: bool = button == 0x111 || button == 0x112
+    let part: Part = s.hover
+    let arg: u32 = s.hover_arg
+    let at: u64 = arg.to_u64()
+    s.news = true
+    match part {
+        .Eye => s.hypr.dispatch("hl.dsp.focus({workspace = $arg})")
+        .Number => if right { s.toggle(.Keys) }
+        .Speaker => if right { s.m.au.mute_out(mut s.m.st, !s.m.st.out.muted) } else { s.toggle(.Sound) }
+        .Mic => if right { s.m.au.mute_mic(mut s.m.st, !s.m.st.mic.muted) } else { s.toggle(.Sound) }
+        .Light | .Battery => s.toggle(.Power)
+        .Wifi => s.toggle(.Wifi)
+        .Bluetooth => s.toggle(.Bluetooth)
+        .Bell => if right { s.set_quiet(!s.m.notes.quiet) } else { s.toggle(.Notices) }
+        .Switch => match s.m.ui.page {
+            .Wifi => s.sv.set_wifi(!s.m.st.wifi_on)
+            .Bluetooth => s.sv.set_bluetooth(mut s.m.bl, !s.m.st.bt_on, s.rfkill)
+            .Notices => s.set_quiet(!s.m.notes.quiet)
+            .Component => if s.m.opened() is .Some(i) { s.m.components[i].send("click\t${s.m.components[i].now.turn}") }
+            _ => {}
+        }
+        .Component => if at < s.m.components.len() { if right { s.m.components[at].send("alt\tbar") } else { s.toggle(.Component, s.m.components[at].id.clone()) } }
+        .Use => s.tell_open("${if right { "alt" } else { "click" }}\t${s.widget(arg)}")
+        .Line => s.focus_field(arg)
+        .OutMute => s.m.au.mute_out(mut s.m.st, !s.m.st.out.muted)
+        .MicMute => s.m.au.mute_mic(mut s.m.st, !s.m.st.mic.muted)
+        .OutPick => s.m.au.choose(false, at)
+        .MicPick => s.m.au.choose(true, at)
+        .AppMute => if at < s.m.au.streams.len() { s.m.au.mute_program(false, at, !s.m.au.streams[at].muted) }
+        .RecMute => if at < s.m.au.recorders.len() { s.m.au.mute_program(true, at, !s.m.au.recorders[at].muted) }
+        .OutLevel | .MicLevel | .AppLevel | .RecLevel | .LightLevel | .Slide => if !s.keyed {
+            s.drag = part
+            s.drag_arg = arg
+            s.pour(part, arg)
+        }
+        .KeyLightStep => s.set_key_light(if s.m.st.key_light == arg { arg.to_i32() - 1 } else { arg.to_i32() })
+        .Profile => s.sv.set_profile(mut s.m.st, arg)
+        .Net => if at < s.m.wf.nets.len() { s.unfold(s.m.wf.nets[at].ssid.clone()) }
+        .Device => if at < s.m.bl.gadgets.len() { s.unfold(s.m.bl.gadgets[at].path.clone()) }
+        .Show => { s.m.ui.reveal = !s.m.ui.reveal }
+        .Join => if arg >= 1000 { if at - 1000 < s.m.bl.gadgets.len() { s.sv.link(mut s.m.bl, s.m.bl.gadgets[at - 1000].path.clone()) } } else { s.submit() }
+        .Leave => if s.m.ui.page == .Wifi { s.sv.leave(mut s.m.wf) } else if at < s.m.bl.gadgets.len() { s.sv.unlink(mut s.m.bl, s.m.bl.gadgets[at].path.clone()) }
+        .Forget => if s.m.ui.page == .Wifi { s.sv.forget_net(mut s.m.wf, at) } else if at < s.m.bl.gadgets.len() { s.sv.forget_gadget(mut s.m.bl, s.m.bl.gadgets[at].path.clone(), s.now) }
+        .Pair => if at < s.m.bl.gadgets.len() { s.sv.pair(mut s.m.bl, s.m.bl.gadgets[at].path.clone()) }
+        .Yes => s.submit()
+        .No => s.sv.cancel_pairing(mut s.m.bl)
+        .Notice => s.open_note(s.note_id(arg), right)
+        .Dismiss => { let _ = s.sv.close_note(mut s.m.notes, s.note_id(arg), 2) }
+        .Answer => {
+            let n: u64 = (arg >> 2).to_u64()
+            if n < s.m.notes.all.len() && (arg & 3).to_u64() < s.m.notes.all[n].actions.len() { s.sv.act_on_note(mut s.m.notes, s.m.notes.all[n].id, s.m.notes.all[n].actions[(arg & 3).to_u64()].0.clone()) }
+        }
+        .ClearAll => while !s.m.notes.all.is_empty() { let _ = s.sv.close_note(mut s.m.notes, s.m.notes.all[0].id, 2) }
+        .Bind => s.toggle_bind(at)
+        _ => {}
+    }
+}
+
+/// A click on a note itself: what it stands for, if it stands for something; otherwise it is read.
+priv fn Shell.open_note(mut s: Shell, id: u32, right: bool) needs { Os } {
+    let .Some(i) = s.m.notes.find(id) else { return }
+    if right {
+        let _ = s.sv.close_note(mut s.m.notes, id, 2)
+    } else if s.m.notes.all[i].opens {
+        s.sv.act_on_note(mut s.m.notes, id, "default")
+    } else {
+        s.m.notes.all[i].until = 0
+        s.m.notes.all[i].seen = true
+    }
+}
+
+/// Shows what can be done with a network or a device, or puts it away again.
+priv fn Shell.unfold(mut s: Shell, what: str) {
+    s.m.ui.pick = if s.m.ui.pick == what { "" } else { what.clone() }
+    s.m.ui.field = ""
+    s.m.ui.reveal = false
+}
+
+/// What is typed next goes into field `at` of the open section.
+priv fn Shell.focus_field(mut s: Shell, at: u32) {
+    let id: str = s.widget(at)
+    let now: str = if s.m.typing() is .Some(i) { s.widget(i.to_u32()) } else { "" }
+    if now != id { s.m.ui.field = "" }
+    s.m.ui.pick = id
+}
+
+/// The field on screen has what it needs: join with the password, or answer with the code.
+priv fn Shell.submit(mut s: Shell) needs { Os } {
+    if s.m.ui.page == .Component {
+        let .Some(i) = s.m.typing() else { return }
+        let id: str = s.widget(i.to_u32())
+        s.tell_open("text\t$id\t${s.m.ui.field}")
+        s.m.ui.field = ""
+        return
+    }
+    if s.m.ui.page == .Bluetooth {
+        if s.m.bl.question is .Pin | .Passkey && s.m.ui.field.is_empty() { return }
+        s.sv.reply_blue(mut s.m.bl, true, s.m.ui.field)
+        s.m.ui.field = ""
+        return
+    }
+    let .Some(i) = s.m.wf.find(s.m.ui.pick) else { return }
+    let asks: bool = s.m.asks_password(i)
+    if asks && s.m.ui.field.len() < 8 {
+        s.m.wf.said = "That is too short. Wi-Fi passwords have at least 8 letters."
+        s.m.wf.said_of = s.m.ui.pick.clone()
+        return
+    }
+    s.sv.join(mut s.m.wf, i, if asks { s.m.ui.field.clone() } else { "" })
+    // The password stays typed until it is known to be good; a slip should cost one letter.
+}
+
+/// Whether there is something on screen that takes letters.
+priv fn Shell.types(s: Shell) -> bool {
+    if s.m.ui.page == .Component { return s.m.typing() is .Some(_) }
+    if s.m.ui.page == .Bluetooth { return s.m.bl.question is .Pin | .Passkey }
+    if s.m.ui.page != .Wifi { return false }
+    if s.m.wf.find(s.m.ui.pick) is .Some(i) { s.m.asks_password(i) } else { false }
+}
+
+/// Changes the level under the pointer or the focus. Answers whether there was one.
+priv fn Shell.nudge(mut s: Shell, dir: i32) -> bool needs { Os } {
+    match s.hover {
+        .OutLevel | .OutMute => s.step_volume(dir)
+        .MicLevel | .MicMute => s.step_mic(dir)
+        .AppLevel | .AppMute => s.step_program(false, s.hover_arg.to_u64(), dir)
+        .RecLevel | .RecMute => s.step_program(true, s.hover_arg.to_u64(), dir)
+        .LightLevel => s.step_light(dir)
+        .KeyLightStep => s.step_key_light(dir)
+        .Slide => if s.m.opened() is .Some(i) {
+            let k: u64 = s.hover_arg.to_u64()
+            if k < s.m.components[i].now.rows.len() { s.slide_to(s.hover_arg, s.m.components[i].now.rows[k].value.to_i32() + dir * 50) }
+        }
+        _ => return false
+    }
+    s.news = true
+    true
+}
+
+/// The wheel turned `notches`, or fingers slid `slide` pixels. Down is positive.
+priv fn Shell.scroll(mut s: Shell, notches: i32, slide: i32) needs { Os } {
+    let .Some(i) = s.surf_at(s.over) else { return }
+    s.news = true
+    if s.surfs[i].role == .Panel {
+        if notches != 0 && s.nudge(if notches < 0 { 1 } else { -1 }) { return }
+        if notches != 0 { s.scroll_to += notches * 60 } else {
+            // Fingers move the page itself, so it stays under them.
+            s.scroll_to = s.m.ui.scroll + slide
+            s.m.ui.scroll = imax(0, s.scroll_to)
+        }
+        return
+    }
+    if s.surfs[i].role != .Bar { return }
+    // A touchpad slides; fifteen pixels make a notch.
+    s.wheel += slide
+    let steps: i32 = notches + s.wheel / 15
+    s.wheel -= s.wheel / 15 * 15
+    if steps == 0 { return }
+    let dir: i32 = if steps < 0 { 1 } else { -1 }
+    match s.hover {
+        .Eye | .Number => s.hypr.dispatch(if steps > 0 { "hl.dsp.focus({workspace = \"r+1\"})" } else { "hl.dsp.focus({workspace = \"r-1\"})" })
+        .Light => s.step_light(dir)
+        .Mic => s.step_mic(dir)
+        .Speaker => s.step_volume(dir)
+        .Component => if s.hover_arg.to_u64() < s.m.components.len() { s.m.components[s.hover_arg.to_u64()].send("scroll\tbar\t$dir") }
+        _ => if s.px < s.surfs[i].w / 2 { s.step_light(dir) } else { s.step_volume(dir) }
+    }
+}
+
+// ---- Keyboard
+
+/// The keys that act rather than type go by name once a keymap is known, so a remapped Escape is
+/// still Escape.
+priv fn Shell.act_code(s: Shell, code: u32) -> u32 {
+    let name: str = s.map.name(code)
+    if name.is_empty() { return code }
+    match name {
+        "Escape" => 1, "BackSpace" => 14, "Tab" => 15, "Return" | "KP_Enter" => 28
+        "Up" => 103, "Down" => 108, "Left" => 105, "Right" => 106
+        _ => if code is 1 | 14 | 15 | 28 | 103 | 108 | 105 | 106 { 0 } else { code }
+    }
+}
+
+priv fn Shell.press(mut s: Shell, raw: u32) needs { Os } {
+    if s.panel() is .None { return }
+    s.read_keymap()
+    s.news = true
+    match s.act_code(raw) {
+        1 => if s.m.ui.pick.is_empty() { s.close_panel() } else {
+            s.m.ui.pick = ""
+            s.m.ui.field = ""
+        }
+        14 => {
+            let n: u64 = s.m.ui.field.len()
+            if n > 0 { s.m.ui.field = s.m.ui.field[0..n - 1].clone() }
+        }
+        15 => s.step_focus(if s.shift { -1 } else { 1 })
+        103 => s.step_focus(-1)
+        108 => s.step_focus(1)
+        105 => { let _ = s.nudge(-1) }
+        106 => { let _ = s.nudge(1) }
+        28 => if s.keyed && clickable(s.hover) { s.click(0x110) } else if s.types() || s.m.bl.question != .None || !s.m.ui.pick.is_empty() { s.submit() }
+        _ => {
+            if !s.types() || s.mods & 0x4c != 0 || s.m.ui.field.len() >= (if s.m.ui.page == .Component { 400 } else { 63 }) { return }
+            let c: u32 = s.map.typed(raw, s.shift)
+            if c == 0 { return }
+            if s.caps && ((c | 32) >= 97 && (c | 32) <= 122) { c = c ^ 32 }
+            s.m.ui.field.push(std.text.from_utf8_lossy([c.to_u8()]))
+        }
+    }
+}
+
+/// Moves the focus to the next thing that can be used, and brings it into view.
+priv fn Shell.step_focus(mut s: Shell, by: i32) {
+    let .Some(i) = s.panel() else { return }
+    let all: Vec<Zone> = []
+    // The switch is painted last, but it is the first thing on the page.
+    for z in s.surfs[i].zones { if z.part == .Switch { all.push(z) } }
+    for z in s.surfs[i].zones { if (clickable(z.part) && z.part != .Switch) || z.part == .Line { all.push(z) } }
+    if all.is_empty() { return }
+    let n: i32 = all.len().to_i32()
+    let at: i32 = if by > 0 { -1 } else { n }
+    if s.on == s.surfs[i].wl { for k in 0..n { if all[k.to_u64()].part == s.hover && all[k.to_u64()].arg == s.hover_arg { at = k } } }
+    let z: Zone = all[((at + by + n) % n).to_u64()]
+    s.on = s.surfs[i].wl
+    s.keyed = true
+    s.hover = z.part
+    s.hover_arg = z.arg
+    if z.part == .Switch { return }
+    if z.part == .Line { s.focus_field(z.arg) }
+    if z.r.y < HEAD_H { s.scroll_to += z.r.y - HEAD_H }
+    if z.r.bottom() > s.surfs[i].h - JAW_H - 8 { s.scroll_to += z.r.bottom() - s.surfs[i].h + JAW_H + 8 }
+}
+
+/// Most panels close without a letter typed, so the keymap is read at the first key.
+priv fn Shell.read_keymap(mut s: Shell) needs { Os } {
+    if s.map_fd < 0 { return }
+    if s.map_size < 1_000_000 {
+        let buf: Vec<u8> = Vec.filled(s.map_size.to_u64(), 0)
+        let n: i64 = Os.pread(s.map_fd, mut buf, 0) ?? 0
+        if n > 1 { s.map.parse(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64() - 1])) }
+    }
+    let _ = Os.close(s.map_fd)
+    s.map_fd = -1
+}
+
+// ---- Events
+
+priv fn Shell.bind(mut s: Shell, name: u32, iface: str, version: u32, kind: Kind, arg: u32 = 0) -> u32 {
+    let id: u32 = s.w.make(kind, arg)
+    s.w.begin(s.registry, 0)
+    s.w.word(name)
+    s.w.text(iface)
+    s.w.word(version)
+    s.w.word(id)
+    s.w.end()
+    id
+}
+
+priv fn Shell.found(mut s: Shell, name: u32, iface: str, version: u32) {
+    match iface {
+        "wl_compositor" => { s.compositor = s.bind(name, iface, 4, .Compositor) }
+        "wl_shm" => { s.shm = s.bind(name, iface, 1, .Shm) }
+        "zwlr_screencopy_manager_v1" => { s.camera = s.bind(name, iface, 1, .Camera) }
+        "zwlr_layer_shell_v1" => { s.layers = s.bind(name, iface, if version < 4 { version } else { 4 }, .LayerShell) }
+        "wl_subcompositor" => { s.subs = s.bind(name, iface, 1, .Quiet) }
+        "wp_viewporter" => { s.views = s.bind(name, iface, 1, .Quiet) }
+        "wl_seat" => if s.seat == 0 { s.seat = s.bind(name, iface, 5, .Seat) }
+        "wl_output" => {
+            // From version 4 on it says what it is called.
+            let id: u32 = s.bind(name, iface, if version < 4 { version } else { 4 }, .Output, name)
+            s.outputs.push((name, id, ""))
+        }
+        "wp_cursor_shape_manager_v1" => { s.cursors = s.bind(name, iface, 1, .CursorManager) }
+        "hyprland_global_shortcuts_manager_v1" => { s.shortcuts = s.bind(name, iface, 1, .Shortcuts) }
+        "hyprland_focus_grab_manager_v1" => { s.grabs = s.bind(name, iface, 1, .GrabManager) }
+        _ => {}
+    }
+}
+
+/// Once every global is known: a bar on each screen, and the actions offered as global shortcuts.
+priv fn Shell.settle(mut s: Shell) needs { Os } {
+    if s.shortcuts != 0 {
+        for i in 0..ACTIONS.len() {
+            let (name, about): (str, str) = ACTIONS[i]
+            let id: u32 = s.w.make(.Shortcut, i.to_u32())
+            s.w.begin(s.shortcuts, 0)
+            s.w.word(id)
+            s.w.text(name)
+            s.w.text("marrow")
+            s.w.text(about)
+            s.w.text("")
+            s.w.end()
+        }
+    }
+    for (_name, id, _called) in s.outputs.clone() { let _ = s.open(.Bar, id, 0, BAR_REACH) }
+}
+
+priv fn Shell.pump_wayland(mut s: Shell) needs { Os, std.os.Libc, std.sys.Stdio } {
+    s.w.fill()
+    let b: std.bytes.Bytes = std.mem.replace(mut s.w.inb, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at + 8 <= b.len() {
+        let word: u32 = std.bytes.load_u32_le(b, at + 4)
+        let size: u64 = (word >> 16).to_u64()
+        if size < 8 || at + size > b.len() { break }
+        let e: Event = Event { id: std.bytes.load_u32_le(b, at), op: word & 0xffff, at: 8 }
+        s.event(e, b.view_of()[at..at + size])
+        at += size
+    }
+    b.consume(at)
+    // A keymap sent to a keyboard that was let go in the meantime belongs to no one.
+    if b.is_empty() {
+        for fd in s.w.fds { let _ = Os.close(fd) }
+        s.w.fds.clear()
+    }
+    // Anything that arrived meanwhile would be behind this remainder, but only `fill` adds to it.
+    s.w.inb = move b
+    if s.moved { s.point() }
+}
+
+priv fn Shell.event(mut s: Shell, ev: Event, b: [u8]) needs { Os, std.os.Libc, std.sys.Stdio } {
+    let e: Event = Event { id: ev.id, op: ev.op, at: 8 }
+    let o: Obj = s.w.obj(e.id)
+    match o.kind {
+        .Display => if e.op == 0 {
+            let id: u32 = e.u32(b)
+            let code: u32 = e.u32(b)
+            std.sys.Stdio.eprintln("marrow: the compositor refused object $id (code $code): ${e.text(b)}")
+            s.w.dead = true
+        } else if e.op == 1 {
+            s.w.spare.push(e.u32(b))
+        }
+        .Registry => if e.op == 0 {
+            let name: u32 = e.u32(b)
+            let iface: str = e.text(b)
+            let version: u32 = e.u32(b)
+            s.found(name, iface, version)
+            // A screen plugged in later gets its bar right away.
+            if iface == "wl_output" && s.surfs.len() > 0 { let _ = s.open(.Bar, s.outputs[s.outputs.len() - 1].1, 0, BAR_REACH) }
+        } else {
+            let gone: u32 = e.u32(b)
+            let left: Vec<(u32, u32, str)> = []
+            for (name, id, called) in s.outputs.clone() {
+                if name != gone {
+                    left.push((name, id, called.clone()))
+                    continue
+                }
+                for i in 0..s.surfs.len() { if s.surfs[i].live && s.surfs[i].output == id { s.close_surf(i) } }
+            }
+            s.outputs = move left
+        }
+        .Callback => {
+            s.w.forget(e.id)
+            s.settle()
+        }
+        .Frame => {
+            s.w.forget(e.id)
+            let i: u64 = o.arg.to_u64()
+            if i < s.surfs.len() && s.surfs[i].live && s.surfs[i].waits {
+                s.surfs[i].waits = false
+                s.surfs[i].turn = true
+                s.surfs[i].stale = true
+            }
+        }
+        .Buffer => {
+            let i: u64 = o.arg.to_u64()
+            if i < s.surfs.len() && s.surfs[i].buf == e.id { s.surfs[i].busy = false }
+            if i < s.surfs.len() && s.surfs[i].cloth.buf == e.id { s.surfs[i].cloth.busy = false }
+        }
+        .LayerSurface => if e.op == 0 {
+            let serial: u32 = e.u32(b)
+            let w: u32 = e.u32(b)
+            let h: u32 = e.u32(b)
+            s.configure(o.arg.to_u64(), serial, w, h)
+        } else {
+            let i: u64 = o.arg.to_u64()
+            if s.surfs[i].role == .Panel {
+                s.close_panel()
+                s.close_surf(i)
+                s.panel_gone()
+            } else { s.close_surf(i) }
+        }
+        .Output => if e.op == 4 {
+            let called: str = e.text(b)
+            for i in 0..s.outputs.len() { if s.outputs[i].1 == e.id { s.outputs[i].2 = called.clone() } }
+        }
+        .Seat => if e.op == 0 && e.u32(b) & 1 != 0 && s.pointer == 0 {
+            s.pointer = s.w.make(.Pointer)
+            s.w.req(s.seat, 0, [s.pointer])
+            if s.cursors != 0 {
+                s.cursor = s.w.make(.CursorDevice)
+                s.w.req(s.cursors, 1, [s.cursor, s.pointer])
+            }
+        }
+        .Photo => s.photo_event(o.arg.to_u64(), mut e, b)
+        .Pointer => s.pointer_event(mut e, b)
+        .Keyboard => s.keyboard_event(mut e, b)
+        .Shortcut => if e.op == 0 { let _ = s.act(ACTIONS[o.arg.to_u64()].0) }
+        .Grab => s.close_panel()
+        _ => {}
+    }
+}
+
+priv fn Shell.pointer_event(mut s: Shell, mut e: Event, b: [u8]) needs { Os } {
+    match e.op {
+        0 => {
+            let serial: u32 = e.u32(b)
+            s.w.objs[s.pointer.to_u64()] = Obj { kind: .Pointer, arg: serial }
+            s.over = e.u32(b)
+            s.px = e.fixed(b)
+            s.py = e.fixed(b)
+            s.let_go()
+            if s.cursor != 0 { s.w.req(s.cursor, 1, [serial, 1]) }
+            s.moved = true
+        }
+        1 => {
+            // Notes wait while they are read, and a moment longer.
+            if s.reading() { for i in s.m.notes.popups() { if s.m.notes.all[i].until < s.now + 2_500_000_000 { s.m.notes.all[i].until = s.now + 2_500_000_000 } } }
+            s.over = NONE
+            s.let_go()
+            s.drag = .None
+            s.moved = false
+            s.wheel = 0
+            s.news = true
+        }
+        2 => {
+            let _ = e.u32(b)
+            s.px = e.fixed(b)
+            s.py = e.fixed(b)
+            s.moved = true
+        }
+        3 => {
+            let _ = e.u32(b)
+            let _ = e.u32(b)
+            let button: u32 = e.u32(b)
+            if s.moved { s.point() }
+            if e.u32(b) == 1 { s.click(button) } else if s.drag != .None {
+                s.drag = .None
+                s.moved = true
+            }
+        }
+        4 => {
+            let _ = e.u32(b)
+            if e.u32(b) == 0 { s.slide += e.i32(b) }
+        }
+        8 => if e.u32(b) == 0 { s.notches += e.i32(b) }
+        5 => {
+            let n: i32 = s.notches
+            let slide: i32 = s.slide / 256
+            s.notches = 0
+            if n != 0 { s.slide = 0 } else { s.slide -= slide * 256 }
+            if n != 0 || slide != 0 { s.scroll(n, if n != 0 { 0 } else { slide }) }
+        }
+        _ => {}
+    }
+}
+
+/// The pointer rests on the pop-ups.
+priv fn Shell.reading(s: Shell) -> bool { if s.surf_at(s.over) is .Some(i) { s.surfs[i].role == .Popups } else { false } }
+
+priv fn Shell.keyboard_event(mut s: Shell, mut e: Event, b: [u8]) needs { Os } {
+    match e.op {
+        0 => {
+            let _ = e.u32(b)
+            let size: u32 = e.u32(b)
+            let fd: i32 = s.w.fds.remove(0) ?? return
+            if s.map_fd >= 0 { let _ = Os.close(s.map_fd) }
+            s.map_fd = fd
+            s.map_size = size
+        }
+        2 => {
+            s.held = 0
+            s.mods = 0
+        }
+        3 => {
+            let _ = e.u32(b)
+            let _ = e.u32(b)
+            let code: u32 = e.u32(b)
+            if e.u32(b) == 1 {
+                s.held = if code is 14 | 15 | 103 | 108 | 105 | 106 { code } else { 0 }
+                s.repeat_at = s.now + 400_000_000
+                s.press(code)
+            } else if code == s.held { s.held = 0 }
+        }
+        4 => {
+            let _ = e.u32(b)
+            s.mods = e.u32(b) & 0xcd
+            s.shift = s.mods & 1 != 0
+            let _ = e.u32(b)
+            s.caps = e.u32(b) & 2 != 0
+        }
+        _ => {}
+    }
+}
+
+// ---- The loop
+
+/// Reads what changes slowly and has no one to announce it.
+priv fn Shell.tick(mut s: Shell) needs { Os, std.sys.Clock } {
+    s.hw.read_load(mut s.m.st)
+    s.stretch()
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let dt: std.time.DateTime = std.time.local(now) catch { _ => std.time.utc(now) }
+    let clock: str = std.time.format_civil(dt, "%H:%M")
+    if clock != s.m.st.clock {
+        s.m.st.clock = clock
+        s.m.st.date = std.time.format_civil(dt, "%A %e %B").replace("  ", " ")
+        s.sv.ask_network()
+        s.hw.read_battery(mut s.m.st)
+        s.hw.read_key_light(mut s.m.st)
+        s.warn_battery()
+    }
+    s.hw.read_lights(mut s.m.st)
+    if s.m.au.fd < 0 { s.m.au.dial(s.runtime) }
+}
+
+/// Gives every thread of drool its next length. It gets there in a few steps, and small changes
+/// are not worth one.
+priv fn Shell.stretch(mut s: Shell) {
+    let moves: bool = false
+    for i in 0..s.surfs.len() {
+        if !s.surfs[i].live || s.surfs[i].role != .Bar { continue }
+        let to: Vec<Drip> = []
+        drips(s.m.st.cores, s.surfs[i].w, mut to)
+        for j in 0..to.len() {
+            if j >= s.surfs[i].runs.len() { break }
+            if (to[j].len - s.surfs[i].runs[j].len).abs() < 3.0 { to[j] = s.surfs[i].runs[j] } else { moves = true }
+        }
+        s.surfs[i].goal = move to
+    }
+    if moves { s.drip_left = 3 }
+}
+
+/// One step of that, thirty times a second: this is scenery, not an answer to anyone.
+priv fn Shell.drip_step(mut s: Shell) {
+    let n: f32 = s.drip_left.to_f32()
+    for i in 0..s.surfs.len() {
+        for j in 0..s.surfs[i].goal.len() {
+            if j >= s.surfs[i].runs.len() { break }
+            s.surfs[i].runs[j].len += (s.surfs[i].goal[j].len - s.surfs[i].runs[j].len) / n
+            s.surfs[i].runs[j].hot += (s.surfs[i].goal[j].hot - s.surfs[i].runs[j].hot) / n
+        }
+    }
+    s.drip_left -= 1
+    s.drip_at = s.now + 33_000_000
+}
+
+/// Says so once at 20% and once at 5%, like the shell before it.
+priv fn Shell.warn_battery(mut s: Shell) needs { Os } {
+    let b: Battery = s.m.st.battery
+    if !b.present || b.charge != .Draining {
+        s.warned = 100
+        return
+    }
+    for at in [20u32, 5u32] {
+        if b.percent <= at && s.warned > at {
+            s.warned = at
+            s.sv.notify(if at == 5 { "Battery almost empty" } else { "Battery low" }, "${b.percent}% left. Plug in the charger.")
+        }
+    }
+}
+
+/// A line from `marrow ACTION`: run it and say whether it was understood.
+priv fn Shell.take_command(mut s: Shell) needs { Os } {
+    let fd: i32 = Os.accept4(s.control, 0, 0, SOCK_CLOEXEC) ?? return
+    let p: [PollFd; 1] = [PollFd { fd, events: POLLIN, revents: 0 }]
+    let buf: Vec<u8> = Vec.filled(128, 0)
+    if (Os.poll(mut p, 200) ?? 0) > 0 {
+        let n: i64 = Os.read(fd, mut buf) ?? 0
+        let known: bool = n > 0 && s.act(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]).trim())
+        let _ = try send_all(fd, if known { "ok" } else { "unknown" })
+    }
+    let _ = Os.close(fd)
+}
+
+/// Breaks new notes into lines, and counts as seen what is on screen anyway.
+priv fn Shell.take_notes(mut s: Shell) needs { std.os.Libc } {
+    for i in 0..s.m.notes.all.len() {
+        if s.m.notes.all[i].lines.is_empty() && !s.m.notes.all[i].body.is_empty() { s.m.notes.all[i].lines = s.ty.wrap(.Text, 15, s.m.notes.all[i].body, NOTE_ROOM, 3) }
+    }
+    if s.panel() is .Some(_) && s.m.ui.page == .Notices { s.m.notes.show_list() }
+}
+
+/// The earliest of `a` and `b`, where 0 is never.
+priv fn sooner(a: u64, b: u64) -> u64 { if b != 0 && b < a { b } else { a } }
+
+/// What was put off until later and is now due.
+priv fn Shell.due(mut s: Shell) needs { Os } {
+    let now: u64 = s.now
+    let hits: fn(u64, u64) -> bool = { at, t => at != 0 && t >= at }
+    if hits(s.m.au.due, now) { s.m.au.ask_all() }
+    if hits(s.m.wf.due, now) { s.sv.look_at_air(mut s.m.wf, now) }
+    if hits(s.m.wf.scan_at, now) { s.sv.scan(mut s.m.wf, now) }
+    if hits(s.m.bl.due, now) { s.sv.look_at_blue(mut s.m.bl, now) }
+    if hits(s.m.bl.power_at, now) { s.sv.power_blue(mut s.m.bl, true, "second") }
+    if s.drip_left > 0 && now >= s.drip_at {
+        s.drip_step()
+        s.news = true
+    }
+    if s.osd_until != 0 && now >= s.osd_until {
+        s.osd_until = 0
+        if s.find(.Osd) is .Some(i) { s.close_surf(i) }
+    }
+    if s.held != 0 && now >= s.repeat_at {
+        s.repeat_at = now + 40_000_000
+        s.press(s.held)
+    }
+    if !s.reading() && hits(s.m.notes.next_end(), now) {
+        for id in s.m.notes.expire(now) { s.sv.say_closed(id, 1) }
+        s.news = true
+    }
+    // A screen that is off asks for no frames; the panel still has to go.
+    if s.closing != 0 && now > s.closing + 400_000_000 {
+        if s.find(.Panel) is .Some(i) { s.close_surf(i) }
+        s.panel_gone()
+    }
+    for i in 0..s.surfs.len() { if s.surfs[i].mends() is .Some(t) { if now >= t { s.close_surf(i) } } }
+}
+
+/// When what was left has to be gone, even if its screen never asked for the end of it.
+priv fn Surf.mends(f: Surf) -> Option<u64> { if f.live && f.role is .Cat | .Bleed {
+        .Some(f.born + 1_500_000_000 + (CAT_LIFE / f.speed).to_u64() * 1_000_000)
+    } else { .None } }
+
+pub fn Shell.run(mut s: Shell, control: i32, door: i32, system: str, session: str) -> u8
+    needs { Os, std.os.Libc, std.sys.Clock, std.sys.Stdio }
+{
+    s.control = control
+    s.door = door
+    s.now = std.sys.Clock.now()
+    s.m.au.at(s.now)
+    s.hold_still()
+    s.registry = s.w.make(.Registry)
+    s.w.req(1, 1, [s.registry])
+    let done: u32 = s.w.make(.Callback)
+    s.w.req(1, 0, [done])
+    s.tick()
+    s.hypr.read_workspaces(mut s.m.st)
+    s.gaze = s.m.st.workspace.to_f32()
+    s.hypr.read_window(mut s.m.st)
+    s.hypr.read_layout(mut s.m.st)
+    s.hypr.read_places()
+    s.hold_ends(s.ways().on)
+    s.sv.dial_system(system, mut s.m.bl)
+    s.sv.dial_session(session)
+    let next: u64 = s.now + 1_000_000_000
+    while !s.quit && !s.w.dead {
+        s.w.flush()
+        let now: u64 = std.sys.Clock.now()
+        let wake: u64 = next
+        for t in [s.m.au.due, s.m.wf.due, s.m.wf.scan_at, s.m.bl.due, s.m.bl.power_at, s.osd_until] { wake = sooner(wake, t) }
+        if s.held != 0 { wake = sooner(wake, s.repeat_at) }
+        if s.drip_left > 0 { wake = sooner(wake, s.drip_at + 1) }
+        if !s.reading() { wake = sooner(wake, s.m.notes.next_end()) }
+        if s.closing != 0 { wake = sooner(wake, s.closing + 401_000_000) }
+        for f in s.surfs { if f.mends() is .Some(t) { wake = sooner(wake, t) } }
+        let wait: i32 = if wake <= now { 0 } else { ((wake - now) / 1_000_000 + 1).to_i32() }
+        let p: [PollFd; 26] = [PollFd { fd: -1, events: 0, revents: 0 }; 26]
+        let own: [PollFd; 10] = [
+            watch(s.w.fd), watch(s.hypr.events), watch(s.m.au.fd), watch(s.sv.system.fd), watch(s.sv.session.fd), watch(s.uevents), watch(s.control)
+            PollFd { fd: s.hw.key_light_moved, events: 2, revents: 0 }, watch(s.sv.mirror.fd), watch(s.door)
+        ]
+        for i in 0..10 { p[i] = own[i] }
+        for i in 0..s.m.components.len() { p[10 + i] = watch(s.m.components[i].fd) }
+        let _ = Os.poll(mut p, wait) ?? 0
+        s.now = std.sys.Clock.now()
+        s.m.au.at(s.now)
+        if p[0].revents != 0 { s.pump_wayland() }
+        if p[1].revents != 0 {
+            let w: Stale = s.hypr.pump(mut s.m.st)
+            if !s.hypr.shut.is_empty() { s.feed() }
+            if w.places { s.hypr.read_places() }
+            if w.workspaces { s.hypr.read_workspaces(mut s.m.st) }
+            if w.window { s.hypr.read_window(mut s.m.st) }
+            if w.layout { s.hypr.read_layout(mut s.m.st) }
+            if w.config { s.after_reload() }
+            s.news = true
+        }
+        if p[2].revents != 0 && s.m.au.pump(mut s.m.st) { s.news = true }
+        if p[3].revents != 0 {
+            if s.sv.pump_system(mut s.m.st, mut s.m.wf, mut s.m.bl, s.now) && s.panel() is .None { s.sv.notify("Could not join ${s.m.wf.said_of}", s.m.wf.said) }
+            s.news = true
+        }
+        if p[4].revents != 0 && s.sv.pump_session(mut s.m.notes, s.now, s.m.st.clock) {
+            s.take_notes()
+            s.news = true
+        }
+        if p[8].revents != 0 && s.sv.pump_mirror(mut s.m.notes, s.now, s.m.st.clock) {
+            s.take_notes()
+            s.news = true
+        }
+        if p[5].revents != 0 && s.take_uevents() { s.news = true }
+        if p[6].revents != 0 { s.take_command() }
+        if p[7].revents != 0 && s.hw.key_light_event() {
+            s.hw.read_key_light(mut s.m.st)
+            s.news = true
+        }
+        let many: u64 = s.m.components.len()
+        for i in 0..many { if p[10 + i].revents != 0 && !s.m.components[i].gone { s.hear(i) } }
+        if p[9].revents != 0 { s.welcome() }
+        s.sweep()
+        s.due()
+        if s.now >= next {
+            s.tick()
+            s.news = true
+            // Every two seconds, and on the minute so the clock is never late.
+            let wall: std.time.Timestamp = std.sys.Clock.wall()
+            let left: u64 = 60_000_000_000 - (std.time.Duration.to_seconds_f64(std.time.between(std.time.Timestamp { ns: 0 }, wall)) % 60.0 * 1_000_000_000.0).to_u64()
+            next = s.now + (if left < 2_000_000_000 { left + 2_000_000 } else { 2_000_000_000 })
+            s.pin()
+        }
+        if s.said != s.told {
+            s.told = s.said.clone()
+            if !s.said.is_empty() {
+                std.sys.Stdio.eprintln("marrow: ${s.conf}, ${s.said}")
+                s.sv.notify("marrow.conf has a mistake in it", s.said)
+            }
+        }
+        // However much happened, everything is laid out and painted once.
+        if s.news { s.refresh_all() } else { for i in 0..s.surfs.len() { if s.surfs[i].stale && !s.surfs[i].busy && !s.surfs[i].cloth.busy { s.refresh(i) } } }
+    }
+    s.hold_ends(false)
+    if s.w.dead { 1 } else { 0 }
+}
+
+/// Keeps the few pages that are in use from being swapped out. Otherwise, on a machine short of
+/// memory, the first thing a click does is wait for the disk. Only what has been touched is held.
+priv fn Shell.pin(mut s: Shell) needs { Os } {
+    if s.pinned { return }
+    s.pinned = true
+    let _ = Os.malloc_trim(0)
+    let _ = try Os.mlockall(1 | 4)
+}
+
+priv fn watch(fd: i32) -> PollFd { PollFd { fd, events: POLLIN, revents: 0 } }
+
+/// Only batteries and lights matter; everything else the kernel says is drained and dropped.
+priv fn Shell.take_uevents(mut s: Shell) -> bool needs { Os } {
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let power: bool = false
+    let light: bool = false
+    for _i in 0..64 {
+        let n: i64 = Os.read(s.uevents, mut buf) ?? 0
+        if n <= 0 { break }
+        let t: str = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+        if t.contains("SUBSYSTEM=power_supply") { power = true }
+        if t.contains("SUBSYSTEM=backlight") || t.contains("SUBSYSTEM=leds") { light = true }
+    }
+    if power {
+        s.hw.read_battery(mut s.m.st)
+        s.warn_battery()
+    }
+    if light { s.hw.read_lights(mut s.m.st) }
+    power || light
+}
+
+test "motion gets closer every frame and arrives" {
+    let v: f32 = 0.0
+    let n: u32 = 0
+    while v != 500.0 && n < 200 {
+        let to: f32 = eased(v, 500.0, 0.0078, 2.0)
+        assert to > v && to <= 500.0
+        v = to
+        n += 1
+    }
+    // Under a quarter of a second at 144 frames.
+    assert v == 500.0 && n < 36
+}
+
+test "volume steps are two percent, one near the bottom, and stop at 100" {
+    let p: fn(u32) -> u32 = { v => (v * 100 + 32768) / FULL }
+    assert p(stepped(FULL / 2, 1)) == 52 && p(stepped(FULL / 2, -1)) == 48
+    assert p(stepped(FULL * 5 / 100, 1)) == 6 && p(stepped(FULL * 10 / 100, -1)) == 9
+    assert stepped(FULL, 1) == FULL && stepped(0, -1) == 0
+    // Ten steps up and ten down come back to where they started.
+    let v: u32 = stepped(FULL * 40 / 100, 1)
+    for _i in 0..9 { v = stepped(v, 1) }
+    for _i in 0..10 { v = stepped(v, -1) }
+    assert p(v) == 40
+}

@@ -1,0 +1,320 @@
+/// The shortcuts that belong to the shell: read from Hyprland's live list, turned off and on again
+/// without touching any config file. And the keymap, for typing passwords.
+namespace marrow
+
+pub struct Bind {
+    /// As Hyprland's Lua names it, `SUPER + SHIFT + K`: also what turns it off.
+    pub combo: str
+    pub mods: u32
+    pub key: str
+    pub text: str
+}
+
+pub struct Keys {
+    pub binds: Vec<Bind>
+    /// What was turned off here, and what it did. Kept while the shell runs, and applied again after
+    /// a config reload.
+    pub off: Vec<(str, str)>
+}
+
+pub fn Keys.new() -> Keys { Keys { binds: [], off: [] } }
+
+pub fn mods_text(mask: u32) -> str {
+    let out: str = ""
+    for (b, name) in [(64u32, "SUPER"), (4u32, "CTRL"), (8u32, "ALT"), (1u32, "SHIFT"), (128u32, "MOD5"), (32u32, "MOD3")] {
+        if mask & b != 0 { out.push("$name + ") }
+    }
+    out
+}
+
+/// What a key that needs no explanation does to the hardware this shell looks after.
+priv fn hardware_key(key: str) -> str {
+    match std.text.ascii_lower_str(key) {
+        "xf86audioraisevolume" => "Raise the volume"
+        "xf86audiolowervolume" => "Lower the volume"
+        "xf86audiomute" => "Mute the speakers"
+        "xf86audiomicmute" => "Mute the microphone"
+        "xf86monbrightnessup" => "Brighten the screen"
+        "xf86monbrightnessdown" => "Dim the screen"
+        "xf86kbdbrightnessup" => "Brighten the keyboard"
+        "xf86kbdbrightnessdown" => "Dim the keyboard"
+        _ => ""
+    }
+}
+
+/// Takes in `j/binds` and keeps what is the shell's own business: bindings described as
+/// `Marrow: ...`, and the keys for sound and light. Everything else is between you and Hyprland.
+pub fn Keys.load(mut k: Keys, b: [u8]) {
+    k.binds = []
+    try {
+        let list: std.json.Cursor = std.json.Cursor.new(b)
+        while list.next_elem()? is .Some(c) {
+            let key: str = c.str_or("key", "")?
+            let said: str = one_line(c.str_or("description", "")?)
+            let text: str = if said.starts_with("Marrow: ") { said[8..].clone() } else { hardware_key(key) }
+            if text.is_empty() || key.is_empty() { continue }
+            let mods: u32 = c.u64_or("modmask", 0)?.to_u32()
+            let combo: str = "${mods_text(mods)}$key"
+            // One shortcut can be bound twice, once for the press and once for holding it.
+            if !k.has(combo) { k.binds.push(Bind { combo, mods, key, text }) }
+        }
+    } catch {
+        std.json.Bad { .. } => {}
+    }
+    // What is off is no longer in Hyprland's list, but has to stay in this one to be turned on.
+    for (c, does) in k.off.clone() {
+        if k.has(c) { continue }
+        let at: u64 = 0
+        let i: u64 = 0
+        while i + 3 <= c.len() {
+            if c[i..i + 3] == " + " { at = i + 3 }
+            i += 1
+        }
+        k.binds.push(Bind { combo: c.clone(), mods: mods_of(c), key: c[at..].clone(), text: does.clone() })
+    }
+}
+
+priv fn Keys.has(k: Keys, combo: str) -> bool {
+    for b in k.binds { if b.combo == combo { return true } }
+    false
+}
+
+priv fn mods_of(combo: str) -> u32 {
+    let m: u32 = 0
+    for (b, name) in [(64u32, "SUPER + "), (4u32, "CTRL + "), (8u32, "ALT + "), (1u32, "SHIFT + "), (128u32, "MOD5 + "), (32u32, "MOD3 + ")] {
+        if combo.contains(name) { m |= b }
+    }
+    m
+}
+
+pub fn Keys.is_off(k: Keys, combo: str) -> bool {
+    for (c, _does) in k.off { if c == combo { return true } }
+    false
+}
+
+/// What is printed on the key, rather than what X11 calls it.
+pub fn key_label(key: str) -> str {
+    if key.starts_with("code:") {
+        // Number keys are bound by position, so they work on every layout.
+        let n: u32 = digits(key[5..])
+        if n >= 10 && n <= 19 { return "${(n - 9) % 10}" }
+        let pad: str = match n {
+            79 => "7", 80 => "8", 81 => "9", 83 => "4", 84 => "5", 85 => "6", 87 => "1", 88 => "2", 89 => "3", 90 => "0"
+            _ => return "Key $n"
+        }
+        return "Numpad $pad"
+    }
+    match std.text.ascii_lower_str(key) {
+        "mouse:272" => "Left click"
+        "mouse:273" => "Right click"
+        "mouse:274" => "Middle click"
+        "mouse:275" => "Back button"
+        "mouse:276" => "Forward button"
+        "mouse_up" => "Wheel up"
+        "mouse_down" => "Wheel down"
+        "super_l" | "super_r" => "Super"
+        "page_up" => "Page up"
+        "page_down" => "Page down"
+        "slash" => "/"
+        "backslash" => "\\"
+        "period" => "."
+        "comma" => ","
+        "minus" => "-"
+        "equal" => "="
+        "semicolon" => ";"
+        "apostrophe" => "'"
+        "bracketleft" => "["
+        "bracketright" => "]"
+        "grave" => "`"
+        "return" => "Enter"
+        "xf86audioraisevolume" => "Volume up"
+        "xf86audiolowervolume" => "Volume down"
+        "xf86audiomute" => "Mute"
+        "xf86audiomicmute" => "Mic mute"
+        "xf86kbdbrightnessup" => "Keyboard light up"
+        "xf86kbdbrightnessdown" => "Keyboard light down"
+        "xf86monbrightnessup" => "Brightness up"
+        "xf86monbrightnessdown" => "Brightness down"
+        _ => if key.len() == 1 { std.text.ascii_upper_str(key) } else { key.clone() }
+    }
+}
+
+/// What each key types and what it is called, read out of the compositor's keymap.
+pub struct Keymap {
+    /// For each key code: its first two letters, and where its name starts in `names`.
+    low: Vec<u32>
+    high: Vec<u32>
+    names: Vec<str>
+}
+
+pub fn Keymap.new() -> Keymap { Keymap { low: [], high: [], names: [] } }
+
+/// Reads only what is needed of an xkb keymap: the codes, and the first layout's two levels.
+pub fn Keymap.parse(mut m: Keymap, text: str) {
+    m.low = Vec.filled(256, 0)
+    m.high = Vec.filled(256, 0)
+    m.names = []
+    for _i in 0..256 { m.names.push("") }
+    let codes: Map<str, u64> = Map.new()
+    // Keys with a type of their own, the function keys among them, run over several lines.
+    let held: str = ""
+    for line in text.lines() {
+        let s: str = line.trim()
+        if s.starts_with("<") {
+            let end: u64 = s.find(">") ?? continue
+            let eq: u64 = s.find("=") ?? continue
+            let n: u32 = digits(s[eq + 1..].trim())
+            if n >= 8 && n < 264 { codes.insert(s[1..end].clone(), (n - 8).to_u64()) }
+        } else if s.starts_with("key <") || !held.is_empty() {
+            held.push(s)
+            if s.ends_with("};") {
+                m.take_key(held, codes)
+                held = ""
+            }
+        }
+    }
+}
+
+priv fn Keymap.take_key(mut m: Keymap, s: str, codes: Map<str, u64>) {
+    let end: u64 = s.find(">") ?? return
+    let code: u64 = codes.lookup(s[5..end]) ?? return
+    let at: u64 = s.find("{") ?? return
+    // The first bracket with names in it; `symbols[1]` and `type[Group1]` brackets come before.
+    while true {
+        let open: u64 = s.find_from("[", at) ?? return
+        let shut: u64 = s.find_from("]", open) ?? return
+        let inner: str = s[open + 1..shut].trim()
+        at = shut + 1
+        if inner.is_empty() || inner.starts_with("Group") || (digits(inner) > 0 && !inner.contains(",") && s[at..].trim().starts_with("=")) { continue }
+        let syms: Vec<str> = inner.split(",")
+        m.names[code] = sym_name(syms[0].trim())
+        m.low[code] = sym_char(syms[0].trim())
+        m.high[code] = if syms.len() > 1 { sym_char(syms[1].trim()) } else { m.low[code] }
+        return
+    }
+}
+
+/// The keys without a character, as bindings name them. Hyprland sends numbers, others send names.
+priv const KEYS_BY_SYM: [(u32, str); 36] = [
+    (0xff08, "BackSpace"), (0xff09, "Tab"), (0xff0d, "Return"), (0xff13, "Pause"), (0xff14, "Scroll_Lock"), (0xff1b, "Escape"),
+    (0xff50, "Home"), (0xff51, "Left"), (0xff52, "Up"), (0xff53, "Right"), (0xff54, "Down"), (0xff55, "Page_Up"), (0xff56, "Page_Down"),
+    (0xff57, "End"), (0xff61, "Print"), (0xff63, "Insert"), (0xff67, "Menu"), (0xff7f, "Num_Lock"), (0xff8d, "KP_Enter"), (0xffff, "Delete"),
+    (0x1008ff02, "XF86MonBrightnessUp"), (0x1008ff03, "XF86MonBrightnessDown"), (0x1008ff04, "XF86KbdLightOnOff"),
+    (0x1008ff05, "XF86KbdBrightnessUp"), (0x1008ff06, "XF86KbdBrightnessDown"), (0x1008ff11, "XF86AudioLowerVolume"),
+    (0x1008ff12, "XF86AudioMute"), (0x1008ff13, "XF86AudioRaiseVolume"), (0x1008ff14, "XF86AudioPlay"), (0x1008ff15, "XF86AudioStop"),
+    (0x1008ff16, "XF86AudioPrev"), (0x1008ff17, "XF86AudioNext"), (0x1008ff1d, "XF86Calculator"), (0x1008ff2a, "XF86PowerOff"),
+    (0x1008ff31, "XF86AudioPause"), (0x1008ffb2, "XF86AudioMicMute"),
+]
+
+priv fn sym_name(s: str) -> str {
+    if !s.starts_with("0x") { return match s { "Prior" => "Page_Up", "Next" => "Page_Down", "NoSymbol" => "", _ => s.clone() } }
+    let v: u32 = hex(s[2..])
+    if v >= 0xffbe && v <= 0xffe0 { return "F${v - 0xffbd}" }
+    for (n, name) in KEYS_BY_SYM { if n == v { return name.clone() } }
+    for (name, n) in SYMS { if n == v { return name.clone() } }
+    if v > 32 && v < 127 { return std.text.from_utf8_lossy([v.to_u8()]) }
+    ""
+}
+
+priv fn hex(s: str) -> u32 {
+    let v: u32 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else { return v }
+        if v > 0x0fffffff { return 0 }
+        v = v * 16 + d
+    }
+    v
+}
+
+pub fn Keymap.name(m: Keymap, code: u32) -> str { if code.to_u64() < m.names.len() { m.names[code.to_u64()].clone() } else { "" } }
+
+pub fn Keymap.typed(m: Keymap, code: u32, shift: bool) -> u32 {
+    if code.to_u64() >= m.low.len() { return 0 }
+    if shift { m.high[code.to_u64()] } else { m.low[code.to_u64()] }
+}
+
+priv const SYMS: [(str, u32); 33] = [
+    ("space", 32), ("exclam", 33), ("quotedbl", 34), ("numbersign", 35), ("dollar", 36), ("percent", 37),
+    ("ampersand", 38), ("apostrophe", 39), ("parenleft", 40), ("parenright", 41), ("asterisk", 42), ("plus", 43),
+    ("comma", 44), ("minus", 45), ("period", 46), ("slash", 47), ("colon", 58), ("semicolon", 59), ("less", 60),
+    ("equal", 61), ("greater", 62), ("question", 63), ("at", 64), ("bracketleft", 91), ("backslash", 92),
+    ("bracketright", 93), ("asciicircum", 94), ("underscore", 95), ("grave", 96), ("braceleft", 123), ("bar", 124),
+    ("braceright", 125), ("asciitilde", 126),
+]
+
+priv fn sym_char(name: str) -> u32 {
+    if name.starts_with("0x") {
+        let v: u32 = hex(name[2..])
+        return if v >= 32 && v < 127 { v } else { 0 }
+    }
+    if name.len() == 1 { return name.byte(0).to_u32() }
+    for (n, c) in SYMS { if n == name { return c } }
+    0
+}
+
+test "only what belongs to the shell is listed" {
+    let k: Keys = Keys.new()
+    k.load(b"[{\"modmask\":64,\"key\":\"A\",\"description\":\"Shell: Toggle sidebar\"},{\"modmask\":64,\"key\":\"W\",\"description\":\"Marrow: Show Wi-Fi\"},{\"modmask\":0,\"key\":\"XF86AudioMute\",\"description\":\"\"},{\"modmask\":0,\"key\":\"XF86AudioMute\",\"description\":\"\"},{\"modmask\":64,\"key\":\"\",\"keycode\":10,\"description\":\"Workspace: 1\"},{\"modmask\":0,\"key\":\"XF86AudioNext\",\"description\":\"\"}]")
+    assert k.binds.len() == 2
+    assert k.binds[0].text == "Show Wi-Fi" && k.binds[0].combo == "SUPER + W"
+    assert k.binds[1].text == "Mute the speakers" && k.binds[1].combo == "XF86AudioMute"
+}
+
+test "keys read the way they are printed" {
+    assert key_label("code:10") == "1" && key_label("code:19") == "0" && key_label("code:87") == "Numpad 1"
+    assert key_label("Page_Up") == "Page up" && key_label("k") == "K" && key_label("code:200") == "Key 200"
+}
+
+test "a binding that is off stays listed so it can come back" {
+    let k: Keys = Keys.new()
+    k.off.push(("SUPER + SHIFT + Page_Up", "Show sound"))
+    k.load(b"[]")
+    assert k.binds.len() == 1 && k.binds[0].key == "Page_Up" && k.binds[0].mods == 65 && k.binds[0].text == "Show sound"
+    assert k.is_off("SUPER + SHIFT + Page_Up")
+}
+
+test "the keymap gives letters and names in both spellings" {
+    let m: Keymap = Keymap.new()
+    m.parse("""
+        <AD01> = 24;
+        <AE01> = 10;
+        <AC11> = 48;
+        key <AD01> {	[               q,               Q ] };
+        key <AE01> {	type= "ALPHABETIC", symbols[1]= [ 1, exclam ] };
+        key <AC11> { [ apostrophe, quotedbl ] };
+        <FK10> = 76;
+        key <FK10>               {
+        	type= "CTRL+ALT",
+        	symbols[1]= [             F10,             F10, XF86Switch_VT_10 ]
+        };
+        """)
+    assert m.typed(16, false) == 113 && m.typed(16, true) == 81
+    assert m.typed(2, false) == 49 && m.typed(2, true) == 33
+    assert m.name(40) == "apostrophe" && m.typed(40, false) == 39
+    assert m.name(68) == "F10" && m.typed(68, false) == 0
+    assert m.typed(200, false) == 0
+    m.parse("""
+        <AD01> = 24;
+        <ESC> = 9;
+        <FK10> = 76;
+        <PGUP> = 112;
+        <AE01> = 10;
+        <AB10> = 61;
+        <I232> = 232;
+        key <ESC> {	[ 0xff1b ] };
+        key <AD01> {	[ 0x71, 0x51 ] };
+        key <AE01> {	[ 0x31, 0x21 ] };
+        key <AB10> {	[ 0x2f, 0x3f ] };
+        key <PGUP> {	[ 0xff55 ] };
+        key <I232> {	[ 0x1008ff03 ] };
+        key <FK10> {
+        	type= "CTRL+ALT",
+        	symbols[1]= [ 0xffc7, 0xffc7, 0x1008fe0a ]
+        };
+        """)
+    assert m.name(1) == "Escape" && m.typed(1, false) == 0
+    assert m.name(16) == "q" && m.typed(16, false) == 113 && m.typed(16, true) == 81
+    assert m.name(2) == "1" && m.typed(2, true) == 33 && m.name(53) == "slash" && m.typed(53, true) == 63
+    assert m.name(68) == "F10" && m.name(104) == "Page_Up" && m.name(224) == "XF86MonBrightnessDown"
+}

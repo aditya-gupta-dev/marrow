@@ -1,0 +1,529 @@
+/// The PulseAudio native protocol, as spoken by PipeWire: volumes, mutes, devices and the streams
+/// of each program. Only the commands a mixer needs, without libpulse.
+namespace marrow
+
+/// The user's own ceiling: this machine's speakers sit behind a protection filter.
+pub const FULL: u32 = 65536
+
+priv const AUTH: u32 = 8
+priv const SET_CLIENT_NAME: u32 = 9
+priv const SERVER_INFO: u32 = 20
+priv const SINK_INFO: u32 = 21
+priv const SINK_LIST: u32 = 22
+priv const SOURCE_INFO: u32 = 23
+priv const SOURCE_LIST: u32 = 24
+priv const STREAM_LIST: u32 = 30
+priv const RECORDER_LIST: u32 = 32
+priv const SUBSCRIBE: u32 = 35
+
+/// A sink, a source or one program's stream.
+pub struct Device {
+    pub index: u32
+    /// What the server calls it; for a stream, empty.
+    pub id: str
+    pub name: str
+    pub level: u32
+    pub channels: u32
+    pub muted: bool
+    /// For a stream, the index of the device at its other end.
+    pub on: u32
+}
+
+pub struct Pulse {
+    pub fd: i32
+    inb: std.bytes.Bytes
+    serial: u32
+    /// The id of the default sink and source.
+    pub sink: str
+    pub source: str
+    out: u32
+    out_channels: u32
+    mic: u32
+    mic_channels: u32
+    pub sinks: Vec<Device>
+    pub sources: Vec<Device>
+    /// Programs that play, and programs that listen.
+    pub streams: Vec<Device>
+    pub recorders: Vec<Device>
+    /// Sources that are a sink heard from behind.
+    monitors: Vec<u32>
+    /// Lists are only kept up to date while the panel shows them.
+    pub detailed: bool
+    /// When to ask again; 0 is never.
+    pub due: u64
+    asked: u64
+    /// When marrow itself last changed a level. The server repeats such changes back, late.
+    own: u64
+    now: u64
+}
+
+pub fn Pulse.new() -> Pulse {
+    Pulse {
+        fd: -1, inb: std.bytes.Bytes.new(), serial: 0, sink: "", source: "", out: 0, out_channels: 2, mic: 0, mic_channels: 1
+        sinks: [], sources: [], streams: [], recorders: [], monitors: [], detailed: false, due: 0, asked: 0, own: 0, now: 0
+    }
+}
+
+/// How long marrow's own word on a level counts more than the server's echo of it.
+priv const ECHO: u64 = 200_000_000
+
+/// Tells the time, once per turn of the loop.
+pub fn Pulse.at(mut p: Pulse, now: u64) { p.now = now }
+priv fn Pulse.echoing(p: Pulse) -> bool { p.own != 0 && p.now < p.own + ECHO }
+
+/// Lets go of everything only the sound section shows.
+pub fn Pulse.forget(mut p: Pulse) {
+    p.detailed = false
+    p.sinks = []
+    p.sources = []
+    p.streams = []
+    p.recorders = []
+}
+
+/// Whether a recording program hears a microphone, and not what the computer plays.
+pub fn Pulse.hears_mic(p: Pulse, d: Device) -> bool {
+    for m in p.monitors { if m == d.on { return false } }
+    true
+}
+
+/// A tagged value list, the way every PulseAudio message is written.
+priv struct Tags { b: std.bytes.Bytes }
+
+priv fn Tags.u32(mut t: Tags, v: u32) {
+    t.b.push_byte('L')
+    t.b.push_u32_be(v)
+}
+priv fn Tags.bool(mut t: Tags, v: bool) { t.b.push_byte(if v { '1' } else { '0' }) }
+priv fn Tags.text(mut t: Tags, s: str) {
+    t.b.push_byte('t')
+    t.b.push_str(s)
+    t.b.push_byte(0)
+}
+priv fn Tags.volume(mut t: Tags, channels: u32, v: u32) {
+    t.b.push_byte('v')
+    t.b.push_byte(channels.to_u8())
+    for _i in 0..channels { t.b.push_u32_be(v) }
+}
+
+/// Starts a command. The reply carries the same tag, whose low bits say which question it answers.
+priv fn Pulse.command(mut p: Pulse, op: u32) -> Tags {
+    let t: Tags = Tags { b: std.bytes.Bytes.with_capacity(128) }
+    for _i in 0..20 { t.b.push_byte(0) }
+    p.serial = (p.serial + 1) & 0xffffff
+    t.u32(op)
+    t.u32((p.serial << 8) | op)
+    t
+}
+
+priv fn Pulse.send(mut p: Pulse, move t: Tags) needs { Os } {
+    let n: u32 = (t.b.len() - 20).to_u32()
+    for i in 0..4u64 {
+        t.b.set(i, (n >> (24 - i.to_u32() * 8)).to_u8())
+        t.b.set(4 + i, 255)
+    }
+    if p.fd >= 0 && (try send_all(p.fd, t.b.view_of())).is_err() { p.hang_up() }
+}
+
+pub fn Pulse.hang_up(mut p: Pulse) needs { Os } {
+    if p.fd >= 0 { let _ = Os.close(p.fd) }
+    p.fd = -1
+    p.inb.clear()
+}
+
+/// Connects and asks for the first picture. Called again after a hang-up until audio is back.
+pub fn Pulse.dial(mut p: Pulse, runtime: str) needs { Os } {
+    p.fd = dial("$runtime/pulse/native") ?? return
+    let t: Tags = p.command(AUTH)
+    t.u32(35)
+    // PipeWire trusts the socket's owner, so the cookie is only there for its shape.
+    t.b.push_byte('x')
+    t.b.push_u32_be(256)
+    for _i in 0..256 { t.b.push_byte(0) }
+    p.send(move t)
+    let n: Tags = p.command(SET_CLIENT_NAME)
+    n.b.push_byte('P')
+    n.text("application.name")
+    n.u32(7)
+    n.b.push_byte('x')
+    n.b.push_u32_be(7)
+    n.b.push_str("marrow")
+    n.b.push_byte(0)
+    n.b.push_byte('N')
+    p.send(move n)
+    let s: Tags = p.command(SUBSCRIBE)
+    s.u32(1 | 2 | 4 | 8 | 0x80)
+    p.send(move s)
+    p.ask_all()
+}
+
+pub fn Pulse.ask_all(mut p: Pulse) needs { Os } {
+    p.due = 0
+    p.asked = p.now
+    let t: Tags = p.command(SERVER_INFO)
+    p.send(move t)
+    if p.detailed {
+        for op in [SINK_LIST, SOURCE_LIST, STREAM_LIST, RECORDER_LIST] {
+            let q: Tags = p.command(op)
+            p.send(move q)
+        }
+    }
+}
+
+priv fn Pulse.ask_device(mut p: Pulse, op: u32, id: str) needs { Os } {
+    let t: Tags = p.command(op)
+    t.u32(std.u32.MAX)
+    t.text(id)
+    p.send(move t)
+}
+
+/// Sets a level, never above 100%. `op` is 36 for a sink, 37 for a program that plays, 38 for a
+/// source, 98 for a program that listens.
+priv fn Pulse.set_level(mut p: Pulse, op: u32, index: u32, channels: u32, v: u32) needs { Os } {
+    p.own = p.now
+    let t: Tags = p.command(op)
+    t.u32(index)
+    if op < 90 && op != 37 { t.b.push_byte('N') }
+    t.volume(if channels == 0 { 1 } else { channels }, if v > FULL { FULL } else { v })
+    p.send(move t)
+}
+
+/// 39 mutes a sink, 40 a source, 69 a program that plays, 99 one that listens.
+priv fn Pulse.set_mute(mut p: Pulse, op: u32, index: u32, on: bool) needs { Os } {
+    p.own = p.now
+    let t: Tags = p.command(op)
+    t.u32(index)
+    if op != 69 && op != 99 { t.b.push_byte('N') }
+    t.bool(on)
+    p.send(move t)
+}
+
+pub fn Pulse.set_out(mut p: Pulse, mut st: State, v: u32) needs { Os } {
+    st.out.level = if v > FULL { FULL } else { v }
+    p.set_level(36, p.out, p.out_channels, v)
+}
+pub fn Pulse.set_mic(mut p: Pulse, mut st: State, v: u32) needs { Os } {
+    st.mic.level = if v > FULL { FULL } else { v }
+    p.set_level(38, p.mic, p.mic_channels, v)
+}
+pub fn Pulse.mute_out(mut p: Pulse, mut st: State, on: bool) needs { Os } {
+    st.out.muted = on
+    p.set_mute(39, p.out, on)
+}
+pub fn Pulse.mute_mic(mut p: Pulse, mut st: State, on: bool) needs { Os } {
+    st.mic.muted = on
+    p.set_mute(40, p.mic, on)
+}
+/// Program `i`, playing or listening.
+pub fn Pulse.set_program(mut p: Pulse, listens: bool, i: u64, v: u32) needs { Os } {
+    let level: u32 = if v > FULL { FULL } else { v }
+    if listens {
+        if i >= p.recorders.len() { return }
+        p.recorders[i].level = level
+        p.set_level(98, p.recorders[i].index, p.recorders[i].channels, level)
+    } else {
+        if i >= p.streams.len() { return }
+        p.streams[i].level = level
+        p.set_level(37, p.streams[i].index, p.streams[i].channels, level)
+    }
+}
+
+pub fn Pulse.mute_program(mut p: Pulse, listens: bool, i: u64, on: bool) needs { Os } {
+    if listens {
+        if i >= p.recorders.len() { return }
+        p.recorders[i].muted = on
+        p.set_mute(99, p.recorders[i].index, on)
+    } else {
+        if i >= p.streams.len() { return }
+        p.streams[i].muted = on
+        p.set_mute(69, p.streams[i].index, on)
+    }
+}
+
+/// Makes row `i` of the outputs, or of the inputs, the one everything uses.
+pub fn Pulse.choose(mut p: Pulse, input: bool, i: u64) needs { Os } {
+    if i >= (if input { p.sources.len() } else { p.sinks.len() }) { return }
+    let to: str = if input { p.sources[i].id.clone() } else { p.sinks[i].id.clone() }
+    if input { p.source = to.clone() } else { p.sink = to.clone() }
+    let t: Tags = p.command(if input { 45 } else { 44 })
+    t.text(to)
+    p.send(move t)
+}
+
+/// Reads values back in order. Anything out of place marks the reader bad and reads as nothing.
+priv struct Untag { at: u64, bad: bool }
+
+priv fn Untag.tag(mut u: Untag, b: [u8], want: u8) -> bool {
+    if u.bad || u.at >= b.len() || b[u.at] != want {
+        u.bad = true
+        return false
+    }
+    u.at += 1
+    true
+}
+priv fn Untag.be(mut u: Untag, b: [u8]) -> u32 {
+    if u.at + 4 > b.len() {
+        u.bad = true
+        return 0
+    }
+    u.at += 4
+    std.bytes.load_u32_be(b, u.at - 4)
+}
+priv fn Untag.u32(mut u: Untag, b: [u8]) -> u32 { if u.tag(b, 'L') { u.be(b) } else { 0 } }
+priv fn Untag.bool(mut u: Untag, b: [u8]) -> bool {
+    if u.bad || u.at >= b.len() { return false }
+    u.at += 1
+    b[u.at - 1] == '1'
+}
+priv fn Untag.text(mut u: Untag, b: [u8]) -> str {
+    if !u.bad && u.at < b.len() && b[u.at] == 'N' {
+        u.at += 1
+        return ""
+    }
+    if !u.tag(b, 't') { return "" }
+    let from: u64 = u.at
+    while u.at < b.len() && b[u.at] != 0 { u.at += 1 }
+    u.at += 1
+    if u.at > b.len() { u.bad = true; return "" }
+    std.text.from_utf8_lossy(b[from..u.at - 1])
+}
+/// The loudest channel, and how many there are.
+priv fn Untag.volume(mut u: Untag, b: [u8]) -> (u32, u32) {
+    if !u.tag(b, 'v') || u.at >= b.len() { return (0, 0) }
+    let n: u32 = b[u.at].to_u32()
+    u.at += 1
+    let top: u32 = 0
+    for _i in 0..n {
+        let v: u32 = u.be(b)
+        if v > top { top = v }
+    }
+    (top, n)
+}
+/// Skips one value of whatever kind comes next.
+priv fn Untag.skip(mut u: Untag, b: [u8]) {
+    if u.bad || u.at >= b.len() {
+        u.bad = true
+        return
+    }
+    let t: u8 = b[u.at]
+    match t {
+        't' => { let _ = u.text(b) }
+        'N' | '1' | '0' => { u.at += 1 }
+        'L' | 'V' => { u.at += 5 }
+        'B' => { u.at += 2 }
+        'R' | 'r' | 'U' | 'T' => { u.at += 9 }
+        'a' => { u.at += 7 }
+        'm' | 'v' => {
+            if u.at + 1 >= b.len() {
+                u.bad = true
+                return
+            }
+            let n: u64 = b[u.at + 1].to_u64()
+            u.at += 2 + (if t == 'm' { n } else { n * 4 })
+        }
+        'x' => {
+            u.at += 1
+            u.at += u.be(b).to_u64()
+        }
+        'P' => { let _ = u.props(b, "") }
+        'f' => {
+            u.at += 3
+            u.skip(b)
+        }
+        _ => { u.bad = true }
+    }
+}
+/// Walks a property list and answers the value of `want`.
+priv fn Untag.props(mut u: Untag, b: [u8], want: str) -> str {
+    let got: str = ""
+    if !u.tag(b, 'P') { return got }
+    while !u.bad && u.at < b.len() && b[u.at] != 'N' {
+        let key: str = u.text(b)
+        let _ = u.u32(b)
+        if !u.tag(b, 'x') { break }
+        let n: u64 = u.be(b).to_u64()
+        if u.at + n > b.len() {
+            u.bad = true
+            break
+        }
+        if key == want && n > 0 { got = std.text.from_utf8_lossy(b[u.at..u.at + n - 1]) }
+        u.at += n
+    }
+    u.at += 1
+    got
+}
+
+/// One entry of a sink or source reply; both have the same shape.
+priv fn read_device(mut u: Untag, b: [u8]) -> Device {
+    let index: u32 = u.u32(b)
+    let id: str = u.text(b)
+    let name: str = u.text(b)
+    for _i in 0..3 { u.skip(b) }
+    let (level, channels): (u32, u32) = u.volume(b)
+    let muted: bool = u.bool(b)
+    // monitor, its name, latency, driver, flags, properties, configured latency, base volume,
+    // state, volume steps, card
+    for _i in 0..11 { u.skip(b) }
+    let ports: u32 = u.u32(b)
+    for _i in 0..ports {
+        for _j in 0..6 { u.skip(b) }
+        if u.bad { break }
+    }
+    u.skip(b)
+    if u.tag(b, 'B') && u.at < b.len() {
+        let n: u32 = b[u.at].to_u32()
+        u.at += 1
+        for _i in 0..n { u.skip(b) }
+    }
+    Device { index, id, name, level, channels, muted, on: 0 }
+}
+
+/// A program that plays (a sink input) or listens (a source output): the same facts in another
+/// order.
+priv fn read_stream(mut u: Untag, b: [u8], listens: bool) -> Device {
+    let d: Device = Device { index: u.u32(b), id: "", name: "", level: 0, channels: 0, muted: false, on: 0 }
+    let media: str = u.text(b)
+    for _i in 0..2 { u.skip(b) }
+    d.on = u.u32(b)
+    for _i in 0..2 { u.skip(b) }
+    if !listens { take_volume(mut u, b, mut d) }
+    for _i in 0..4 { u.skip(b) }
+    if !listens { d.muted = u.bool(b) }
+    let app: str = u.props(b, "application.name")
+    u.skip(b)
+    if listens {
+        take_volume(mut u, b, mut d)
+        d.muted = u.bool(b)
+    }
+    // has volume, volume writable, format
+    for _i in 0..3 { u.skip(b) }
+    // Mixers peek at every stream to draw their needles. That is not listening.
+    d.name = if media == "Peak detect" { "" } else if app.is_empty() { media } else { app }
+    d
+}
+
+priv fn take_volume(mut u: Untag, b: [u8], mut d: Device) {
+    let (level, channels): (u32, u32) = u.volume(b)
+    d.level = level
+    d.channels = channels
+}
+
+/// Handles everything that has arrived. Answers whether anything shown may have changed.
+pub fn Pulse.pump(mut p: Pulse, mut st: State) -> bool needs { Os } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n: i64 = Os.read(p.fd, mut buf) ?? 0
+    if n <= 0 {
+        p.hang_up()
+        st.out.known = false
+        st.mic.known = false
+        return true
+    }
+    p.inb.push_bytes(buf.view_of()[0..n.to_u64()])
+    let all: std.bytes.Bytes = std.mem.replace(mut p.inb, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let again: bool = false
+    while at + 20 <= all.len() {
+        let len: u64 = std.bytes.load_u32_be(all, at).to_u64()
+        if len > 4_000_000 {
+            p.hang_up()
+            return true
+        }
+        if at + 20 + len > all.len() { break }
+        if p.message(all.view_of()[at + 20..at + 20 + len], mut st) { again = true }
+        at += 20 + len
+    }
+    if at < all.len() { p.inb.push_bytes(all.view_of()[at..]) }
+    // One question covers a whole burst of change events, and the echo of marrow's own changes waits
+    // until they are over.
+    if again && p.due == 0 { p.due = if p.echoing() { p.own + ECHO } else if p.now < p.asked + 50_000_000 { p.asked + 50_000_000 } else { p.now } }
+    true
+}
+
+priv fn Pulse.message(mut p: Pulse, b: [u8], mut st: State) -> bool needs { Os } {
+    let u: Untag = Untag { at: 0, bad: false }
+    let op: u32 = u.u32(b)
+    let tag: u32 = u.u32(b)
+    if op == 66 { return true }
+    if op != 2 { return false }
+    match tag & 255 {
+        20 => {
+            for _i in 0..5 { u.skip(b) }
+            let sink: str = u.text(b)
+            let source: str = u.text(b)
+            if !sink.is_empty() { p.ask_device(SINK_INFO, sink) }
+            if !source.is_empty() { p.ask_device(SOURCE_INFO, source) }
+            p.sink = sink
+            p.source = source
+        }
+        21 => {
+            let d: Device = read_device(mut u, b)
+            if u.bad { return false }
+            p.out = d.index
+            p.out_channels = d.channels
+            let (level, muted): (u32, bool) = if p.echoing() && st.out.known && st.out.name == d.name { (st.out.level, st.out.muted) } else { (d.level, d.muted) }
+            st.out = Level { known: true, level, muted, name: d.name.clone() }
+        }
+        23 => {
+            let d: Device = read_device(mut u, b)
+            if u.bad { return false }
+            p.mic = d.index
+            p.mic_channels = d.channels
+            let (level, muted): (u32, bool) = if p.echoing() && st.mic.known && st.mic.name == d.name { (st.mic.level, st.mic.muted) } else { (d.level, d.muted) }
+            st.mic = Level { known: true, level, muted, name: d.name.clone() }
+        }
+        22 => { p.sinks = read_all(mut u, b, 0, mut p.monitors) }
+        24 => {
+            p.monitors.clear()
+            p.sources = read_all(mut u, b, 1, mut p.monitors)
+        }
+        30 => if !p.echoing() { p.streams = read_all(mut u, b, 2, mut p.monitors) } else { p.due = p.own + ECHO }
+        32 => if !p.echoing() { p.recorders = read_all(mut u, b, 3, mut p.monitors) } else { p.due = p.own + ECHO }
+        _ => {}
+    }
+    false
+}
+
+priv fn read_all(mut u: Untag, b: [u8], kind: u32, mut monitors: Vec<u32>) -> Vec<Device> {
+    let out: Vec<Device> = []
+    while u.at < b.len() && !u.bad {
+        let d: Device = if kind >= 2 { read_stream(mut u, b, kind == 3) } else { read_device(mut u, b) }
+        if u.bad || d.name.is_empty() { continue }
+        // A monitor is a sink listened to from behind, not a microphone.
+        if kind == 1 && d.id.ends_with(".monitor") { monitors.push(d.index) } else { out.push(move d) }
+    }
+    out
+}
+
+test "a level never leaves above 100%" {
+    let t: Tags = Tags { b: std.bytes.Bytes.new() }
+    t.volume(2, FULL)
+    let u: Untag = Untag { at: 0, bad: false }
+    assert u.volume(t.b.view_of()) == (65536, 2)
+    assert !u.bad
+}
+
+test "values of every kind are skipped whole" {
+    let t: Tags = Tags { b: std.bytes.Bytes.new() }
+    t.text("abc")
+    t.u32(7)
+    t.bool(true)
+    t.b.push_bytes(b"a\x03\x02\x00\x00\xbb\x80")
+    t.b.push_bytes(b"m\x02\x01\x02")
+    t.b.push_bytes(b"U\x00\x00\x00\x00\x00\x00\x00\x01")
+    t.b.push_byte('P')
+    t.text("application.name")
+    t.u32(4)
+    t.b.push_byte('x')
+    t.b.push_u32_be(4)
+    t.b.push_bytes(b"mpv\x00N")
+    t.u32(99)
+    let u: Untag = Untag { at: 0, bad: false }
+    for _i in 0..6 { u.skip(t.b.view_of()) }
+    assert u.props(t.b.view_of(), "application.name") == "mpv"
+    assert u.u32(t.b.view_of()) == 99 && !u.bad
+}
+
+test "cut-off messages read as nothing instead of running past the end" {
+    let u: Untag = Untag { at: 0, bad: false }
+    let d: Device = read_device(mut u, b"L\x00\x00")
+    assert u.bad && d.level == 0
+}

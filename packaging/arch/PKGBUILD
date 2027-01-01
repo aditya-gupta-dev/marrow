@@ -1,0 +1,49 @@
+# Builds the latest commit. Blood is not in the repositories: install it first, as the README says.
+pkgname=marrow-git
+pkgver=0.3.0
+pkgrel=1
+pkgdesc='Analog-horror bar, control panel and notification daemon for Hyprland'
+arch=('x86_64')
+url='https://github.com/aditya-gupta-dev/marrow'
+license=('MIT' 'OFL-1.1')
+depends=('glibc' 'hyprland')
+makedepends=('git')
+optdepends=(
+    'pipewire-pulse: sound'
+    'networkmanager: Wi-Fi'
+    'bluez: Bluetooth'
+    'power-profiles-daemon: power profiles'
+    'playerctl: the music component'
+    'jq: the wallpaper after marrow-switch'
+    'swaybg: the wallpaper after marrow-switch'
+    'polkit-kde-agent: password window after marrow-switch'
+)
+provides=('marrow')
+conflicts=('marrow')
+options=('!strip')
+source=("marrow::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd marrow
+    printf '%s.r%s.g%s' "$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+    PATH="$HOME/.blood/bin:$PATH" command -v blood >/dev/null || { error 'blood is missing; see https://blood-lang.org'; return 1; }
+}
+
+build() {
+    cd marrow
+    PATH="$HOME/.blood/bin:$PATH" BLOOD_CPU=generic make
+}
+
+check() {
+    cd marrow
+    PATH="$HOME/.blood/bin:$PATH" make check test
+}
+
+package() {
+    cd marrow
+    PATH="$HOME/.blood/bin:$PATH" BLOOD_CPU=generic make DESTDIR="$pkgdir" PREFIX=/usr install
+}

@@ -1,0 +1,192 @@
+/// The connections to the system's services, and who gets what arrives on them: NetworkManager,
+/// BlueZ, the power profiles, the session manager and every program that sends a notification.
+namespace marrow
+
+priv const PROPS: str = "org.freedesktop.DBus.Properties"
+
+pub struct Services {
+    pub system: Bus
+    pub session: Bus
+    /// Overhears notifications while another daemon has their name.
+    pub mirror: Bus
+    pub session_path: str
+}
+
+pub fn Services.new() -> Services { Services { system: Bus.new(), session: Bus.new(), mirror: Bus.new(), session_path: "" } }
+
+pub fn Services.dial_system(mut s: Services, path: str, mut bl: Blue) needs { Os } {
+    s.system.dial(path)
+    s.system.watch("type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.DBus.Properties',path='/org/freedesktop/NetworkManager'")
+    s.system.watch("type='signal',sender='org.freedesktop.NetworkManager',interface='org.freedesktop.NetworkManager.Device',member='StateChanged'")
+    s.system.watch("type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties'")
+    s.system.watch("type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'")
+    s.system.watch("type='signal',path='/net/hadess/PowerProfiles',interface='org.freedesktop.DBus.Properties'")
+    s.ask_network()
+    s.look_at_blue(mut bl, 0)
+    s.system.get("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", .Profile)
+}
+
+pub fn Services.ask_network(mut s: Services) needs { Os } { s.system.get(NM, NM_PATH, NM, .Network) }
+
+pub fn Services.dial_session(mut s: Services, address: str) needs { Os } {
+    // unix:path=/run/user/1000/bus[,guid=...]
+    let at: u64 = address.find("unix:path=") ?? return
+    let rest: str = address[at + 10..]
+    let end: u64 = rest.find(",") ?? rest.len()
+    s.session_path = rest[0..end].clone()
+    s.session.dial(s.session_path)
+    s.ask_for_name()
+}
+
+/// Answers whether a program should be told that joining a network failed.
+pub fn Services.pump_system(mut s: Services, mut st: State, mut wf: Wifi, mut bl: Blue, now: u64) -> bool needs { Os } {
+    s.system.fill()
+    let failed: bool = false
+    while s.system.next() is .Some(m) {
+        if m.kind == 1 {
+            if m.path == "/marrow/agent" && m.iface == "org.bluez.Agent1" { s.agent_called(mut bl, m) } else { s.system.refuse(m.sender, m.serial, "org.freedesktop.DBus.Error.UnknownObject", "there is nothing here") }
+            continue
+        }
+        if m.kind == 4 {
+            s.take_signal(m, mut st, mut wf, mut bl, now, mut failed)
+            continue
+        }
+        let (why, about): (Ask, str) = s.system.claim(m.reply_to)
+        if m.kind == 3 {
+            let w: Walk = Walk.new()
+            let text: str = if m.sig.starts_with("s") { w.text(m.body) } else { "" }
+            match why {
+                .Joined | .Activated => s.join_refused(mut wf, about, m.error, text)
+                .Paired | .Linked | .Unlinked => s.take_gadget(mut bl, why, about, m.error, now)
+                .Radio => bl.take_radio(about, true, now)
+                .Network | .Air => {
+                    wf.gone = true
+                    wf.dev = ""
+                    wf.nets = []
+                    st.wifi_on = false
+                    st.wired = false
+                    st.wifi = ""
+                }
+                _ => {}
+            }
+            continue
+        }
+        match why {
+            .Network => {
+                wf.gone = false
+                s.take_network(m.body, mut st)
+            }
+            .Connection => {
+                let w: Walk = Walk.new()
+                let p: Vec<Value> = w.pick(m.body, ["Type", "SpecificObject"])
+                if p[0].text == "802-11-wireless" && p[1].text.len() > 1 { s.system.get(NM, p[1].text, "org.freedesktop.NetworkManager.AccessPoint", .AccessPoint) }
+            }
+            .AccessPoint => {
+                let w: Walk = Walk.new()
+                let p: Vec<Value> = w.pick(m.body, ["Ssid", "Strength"])
+                st.wifi = one_line(p[0].text)
+                st.wifi_strength = p[1].num.to_u32()
+            }
+            .Air => s.take_air(mut wf, m.body, now)
+            .Saved => s.take_profiles(mut wf, m.body)
+            .Settings => wf.take_settings(about, m.body)
+            .Joined => s.take_joined(mut wf, about, m.body)
+            .Parted => wf.soon(now)
+            .Bluetooth => s.take_bluetooth(mut bl, m.body, mut st)
+            .Paired | .Linked | .Unlinked => s.take_gadget(mut bl, why, about, "", now)
+            .Radio => bl.soon(now)
+            .Profile => take_profile(Walk.new(), m.body, mut st)
+            _ => {}
+        }
+    }
+    failed
+}
+
+priv fn Services.take_signal(mut s: Services, m: Message, mut st: State, mut wf: Wifi, mut bl: Blue, now: u64, mut failed: bool) needs { Os } {
+    if m.path == "/net/hadess/PowerProfiles" {
+        let w: Walk = Walk.new()
+        let _ = w.text(m.body)
+        take_profile(w, m.body, mut st)
+    } else if m.member == "StateChanged" && m.iface == "org.freedesktop.NetworkManager.Device" {
+        let w: Walk = Walk.new()
+        let state: u32 = w.u32(m.body)
+        let _ = w.u32(m.body)
+        if s.device_moved(mut wf, m.path, state, w.u32(m.body), now) { failed = true }
+    } else if m.path.starts_with(NM_PATH) || m.path == "/org/freedesktop" {
+        if m.path == NM_PATH && m.iface == PROPS { s.ask_network() }
+        wf.soon(now)
+    } else if m.path == "/" || m.path.starts_with("/org/bluez") { bl.soon(now) }
+}
+
+priv fn Services.take_network(mut s: Services, b: [u8], mut st: State) needs { Os } {
+    let w: Walk = Walk.new()
+    let p: Vec<Value> = w.pick(b, ["WirelessEnabled", "PrimaryConnection", "PrimaryConnectionType"])
+    st.wifi_on = p[0].num == 1
+    st.wired = p[2].text == "802-3-ethernet"
+    if p[2].text != "802-11-wireless" {
+        st.wifi = ""
+        st.wifi_strength = 0
+    }
+    if p[1].text.len() > 1 { s.system.get(NM, p[1].text, "org.freedesktop.NetworkManager.Connection.Active", .Connection) }
+}
+
+priv fn take_profile(w: Walk, b: [u8], mut st: State) {
+    let r: Walk = Walk { at: w.at, bad: w.bad }
+    match r.pick(b, ["ActiveProfile"])[0].text {
+        "power-saver" => { st.profile = 1 }
+        "balanced" => { st.profile = 2 }
+        "performance" => { st.profile = 3 }
+        _ => {}
+    }
+}
+
+/// Answers whether the list of notes changed.
+pub fn Services.pump_session(mut s: Services, mut n: Notes, now: u64, clock: str) -> bool needs { Os } {
+    s.session.fill()
+    let news: bool = false
+    while s.session.next() is .Some(m) {
+        match m.kind {
+            1 => if m.iface == NOTES || (m.iface.is_empty() && m.path == NOTES_PATH) { if s.notes_called(mut n, m, now, clock) { news = true } } else { s.session.refuse(m.sender, m.serial, "org.freedesktop.DBus.Error.UnknownInterface", "there is nothing here") }
+            2 => if s.session.claim(m.reply_to).0 == .Name {
+                let w: Walk = Walk.new()
+                let got: u32 = w.u32(m.body)
+                // 1 and 4 say the name is marrow's; 2 says someone else has it.
+                n.mine = got == 1 || got == 4
+                if !n.mine { s.overhear() }
+                news = true
+            }
+            4 => if m.member is "NameAcquired" | "NameLost" && m.iface == "org.freedesktop.DBus" {
+                let w: Walk = Walk.new()
+                if w.text(m.body) != NOTES { continue }
+                n.mine = m.member == "NameAcquired"
+                if n.mine { s.mirror.hang_up() } else { s.overhear() }
+                news = true
+            }
+            _ => { let _ = s.session.claim(m.reply_to) }
+        }
+    }
+    news
+}
+
+pub fn Services.pump_mirror(mut s: Services, mut n: Notes, now: u64, clock: str) -> bool needs { Os } {
+    s.mirror.fill()
+    let news: bool = false
+    while s.mirror.next() is .Some(m) {
+        if m.kind == 1 && m.member == "Notify" && m.iface == NOTES && m.sig == "susssasa{sv}i" && n.take(m.body, true, now, clock) != 0 { news = true }
+    }
+    news
+}
+
+pub fn Services.set_profile(mut s: Services, mut st: State, n: u32) needs { Os } {
+    st.profile = n
+    s.system.set("net.hadess.PowerProfiles", "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles", "ActiveProfile", "s", match n { 1 => "power-saver", 2 => "balanced", _ => "performance" })
+}
+
+/// The session manager writes backlights for whoever sits at the machine, without a helper.
+pub fn Services.set_light(mut s: Services, kind: str, name: str, value: u32) needs { Os } {
+    let a: std.bytes.Bytes = std.bytes.Bytes.new()
+    put_text(mut a, kind)
+    put_text(mut a, name)
+    put_u32(mut a, value)
+    s.system.call("org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session", "SetBrightness", "ssu", a.view_of(), .Nothing)
+}

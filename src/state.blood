@@ -1,0 +1,232 @@
+/// Everything the shell shows, kept flat and small. Sources write it, surfaces only read it.
+namespace marrow
+
+@derive(Copy, Eq)
+pub enum Charge { Draining, Charging, Full }
+
+@derive(Copy, Eq)
+pub struct Battery {
+    pub present: bool
+    pub percent: u32
+    pub charge: Charge
+    /// Tenths of a watt going in or out.
+    pub power: u32
+    /// Minutes until empty or full; 0 when unknown.
+    pub minutes: u32
+    /// Full charge against the design capacity, in percent.
+    pub health: u32
+}
+
+/// A volume: `level` of 65536 is 100%.
+pub struct Level {
+    pub known: bool
+    pub level: u32
+    pub muted: bool
+    pub name: str
+}
+
+pub struct State {
+    pub workspace: i32
+    /// Bit `n` is set when workspace `n` has windows; bit `n` of `urgent` when one wants attention.
+    pub occupied: u64
+    pub urgent: u64
+    pub class: str
+    pub title: str
+    pub layout: str
+    pub clock: str
+    pub date: str
+    pub cores: Vec<u8>
+    pub cpu: u32
+    pub memory: u32
+    pub swap: u32
+    pub battery: Battery
+    pub light: u32
+    pub has_light: bool
+    pub key_light: u32
+    pub key_light_max: u32
+    pub out: Level
+    pub mic: Level
+    pub wired: bool
+    pub wifi_on: bool
+    pub wifi: str
+    pub wifi_strength: u32
+    pub bt_on: bool
+    pub bt: str
+    /// Notifications nobody has looked at yet.
+    pub unread: u32
+    pub quiet: bool
+    /// 0 is unknown, then saver, balanced and performance.
+    pub profile: u32
+}
+
+pub fn Level.new() -> Level { Level { known: false, level: 0, muted: false, name: "" } }
+pub fn Level.percent(l: Level) -> u32 { (l.level * 100 + 32768) / 65536 }
+
+pub fn State.new() -> State {
+    State {
+        workspace: 1, occupied: 0, urgent: 0, class: "", title: "", layout: "", clock: "", date: ""
+        cores: [], cpu: 0, memory: 0, swap: 0
+        battery: Battery { present: false, percent: 0, charge: .Draining, power: 0, minutes: 0, health: 0 }
+        light: 0, has_light: false, key_light: 0, key_light_max: 0
+        out: Level.new(), mic: Level.new()
+        wired: false, wifi_on: false, wifi: "", wifi_strength: 0, bt_on: false, bt: ""
+        unread: 0, quiet: false, profile: 0
+    }
+}
+
+/// One rectangle of a surface that can change, be pointed at, or both. `sig` stands for what it
+/// shows: when a new layout gives the same place the same `sig`, those pixels are left alone.
+@derive(Copy)
+pub struct Zone {
+    pub part: Part
+    pub arg: u32
+    pub r: Rect
+    pub sig: u64
+}
+
+/// The sections of the panel. Each belongs to an icon in the bar.
+@derive(Copy, Eq)
+pub enum Page { Sound, Wifi, Bluetooth, Power, Notices, Keys, Component }
+
+@derive(Copy, Eq)
+pub enum Part {
+    None
+    // The bar.
+    Number
+    Eye
+    Title
+    Clock
+    Cpu
+    Memory
+    Swap
+    Layout
+    Speaker
+    Mic
+    Light
+    Wifi
+    Bluetooth
+    Battery
+    Bell
+    Level
+    Drip
+    // Every section.
+    Back
+    Head
+    Switch
+    Label
+    Say
+    Note
+    Face
+    // Sound.
+    OutMute
+    OutLevel
+    OutPick
+    MicMute
+    MicLevel
+    MicPick
+    AppMute
+    AppLevel
+    RecMute
+    RecLevel
+    // Wi-Fi and Bluetooth.
+    Net
+    Device
+    Field
+    Show
+    Join
+    Leave
+    Forget
+    Pair
+    Yes
+    No
+    // Power.
+    LightLevel
+    KeyLightStep
+    Profile
+    Supply
+    // Notifications.
+    Notice
+    Answer
+    Dismiss
+    ClearAll
+    // Shortcuts.
+    Bind
+    // Components: the icon in the bar, and what is read, pressed, dragged and typed into.
+    Component
+    Plain
+    Use
+    Slide
+    Line
+}
+
+/// A running fingerprint of what a zone shows.
+@overflow(wrap)
+pub fn sig(seed: u64, v: u64) -> u64 { ((seed ^ v) * 1099511628211).rotate_left(17) ^ v }
+
+@overflow(wrap)
+pub fn sig_text(seed: u64, s: str) -> u64 {
+    let h: u64 = seed ^ 14695981039346656037
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211 }
+    h
+}
+
+/// Collects into `dirty` what must be painted again to turn the picture of `old` into `new`.
+pub fn changed(old: [Zone], new: [Zone], mut dirty: Vec<Rect>) {
+    let n: u64 = if old.len() > new.len() { old.len() } else { new.len() }
+    for i in 0..n {
+        if i >= new.len() {
+            dirty.push(old[i].r)
+        } else if i >= old.len() {
+            dirty.push(new[i].r)
+        } else {
+            let a: Zone = old[i]
+            let b: Zone = new[i]
+            if a.sig == b.sig && a.r == b.r && a.part == b.part && a.arg == b.arg { continue }
+            dirty.push(a.r)
+            if a.r != b.r { dirty.push(b.r) }
+        }
+    }
+}
+
+/// Joins rectangles that overlap, so that nothing is painted twice.
+pub fn merge(mut all: Vec<Rect>) {
+    let i: u64 = 0
+    while i < all.len() {
+        let j: u64 = i + 1
+        let grew: bool = false
+        while j < all.len() {
+            if all[i].meets(all[j]) {
+                all[i] = all[i].join(all[j])
+                let _ = try all.swap_remove(j)
+                grew = true
+            } else { j += 1 }
+        }
+        // What it grew into may touch something already passed.
+        if !grew { i += 1 }
+    }
+}
+
+test "overlapping rectangles become one, and the rest stay apart" {
+    let v: Vec<Rect> = [rect(0, 0, 10, 10), rect(50, 0, 5, 5), rect(5, 5, 10, 10), rect(14, 14, 10, 10)]
+    merge(mut v)
+    assert v.len() == 2 && v[0] == rect(0, 0, 24, 24) && v[1] == rect(50, 0, 5, 5)
+}
+
+test "only zones that moved or show something else are painted again" {
+    let a: [Zone; 3] = [
+        Zone { part: .Clock, arg: 0, r: rect(0, 0, 10, 10), sig: 1 }
+        Zone { part: .Cpu, arg: 0, r: rect(20, 0, 10, 10), sig: 2 }
+        Zone { part: .Eye, arg: 1, r: rect(40, 0, 10, 10), sig: 3 }
+    ]
+    let b: [Zone; 3] = a
+    let d: Vec<Rect> = []
+    changed(a, b, mut d)
+    assert d.is_empty()
+    b[1].sig = 9
+    b[2].r = rect(41, 0, 10, 10)
+    changed(a, b, mut d)
+    assert d == [rect(20, 0, 10, 10), rect(40, 0, 10, 10), rect(41, 0, 10, 10)]
+    d.clear()
+    changed(a, b[0..1], mut d)
+    assert d.len() == 2
+}

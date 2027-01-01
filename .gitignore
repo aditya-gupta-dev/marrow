@@ -1,0 +1,14 @@
+/out/
+/tests/out/
+/dist/
+target/
+__pycache__/
+*.pyc
+*.egg-info/
+/sdk/python/build/
+/packaging/arch/*.pkg.tar.*
+/packaging/arch/marrow/
+/packaging/arch/src/
+/packaging/arch/pkg/
+# Other people's pictures; see wallpapers/README.md
+/wallpapers/[6-9].png
