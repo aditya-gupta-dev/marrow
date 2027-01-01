@@ -52,4 +52,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck switch.sh tools/fonts.sh tests/run tests/lib/sandbox.sh tests/lib/outer.sh tests/lib/inner.sh
+      - run: shellcheck switch.sh tools/fonts.sh tools/film.sh tests/run tests/lib/sandbox.sh tests/lib/outer.sh tests/lib/inner.sh

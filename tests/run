@@ -34,6 +34,7 @@ case " ${suites[*]} " in *-rust\ *)
     cp "$CARGO_TARGET_DIR/release/probe" "$BUILT/probe-rust"; cp "$CARGO_TARGET_DIR/release/examples/music" "$BUILT/music-rust" ;;
 esac
 
+# shellcheck disable=SC2016  # the inner shell is the one that fills these in
 printf '%s\n' "${suites[@]}" | xargs -P "${JOBS:-3}" -I{} sh -c 'mkdir -p "$WORK/{}"; "$LIB/sandbox.sh" "$TESTS/suites/{}.sh" > "$WORK/{}/log" 2>&1'
 passed=0; failed=0
 for n in "${suites[@]}"; do
