@@ -1,5 +1,6 @@
 /// Design bench: paints the bar or a section of the panel from made-up state into a PPM file, with
-/// no compositor involved. `blood run marrow.shot.main -- bar out.ppm`. Not part of the shell.
+/// no compositor involved. `blood run marrow.shot.main -- bar out.ppm`. Not part of the shell. It
+/// also makes the README's heading, `name`, and the lines in its film, `caption out.ppm TEXT`.
 namespace marrow
 
 priv fn program(name: str, level: u32, on: u32) -> Device { Device { index: on, id: name.clone(), name: name.clone(), level, channels: 2, muted: false, on } }
@@ -68,6 +69,25 @@ pub fn sample() -> Model {
     m
 }
 
+/// The heading of the README: the name between two jaws, standing in blood.
+pub fn Canvas.name(mut c: Canvas, mut t: Type, w: i32, h: i32) needs { std.os.Libc } {
+    c.tape(rect(0, 0, w, h))
+    let (px, y): (u32, i32) = (160, 128)
+    let x: f32 = ((w.to_f32() - t.measure(.Display, px, "marrow")) * 0.5).floor()
+    let _ = c.write(mut t, .Display, px, x - 4.0, y, "marrow", 0x7c1e16)
+    let _ = c.write(mut t, .Display, px, x + 4.0, y, "marrow", 0x1f4f57)
+    let _ = c.write_soaked(mut t, .Display, px, x, y, "marrow", WHITE, RED, y - 40, y - 12)
+    c.teeth(rect(0, 0, w, h), 0, 1, 0, JAW_SEED, 20.0)
+    c.lower_jaw(w, h, 0, 9)
+}
+
+/// What is written below the scenes of the film.
+pub fn Canvas.caption(mut c: Canvas, mut t: Type, w: i32, h: i32, s: str) needs { std.os.Libc } {
+    c.tape(rect(0, 0, w, h))
+    let x: f32 = ((w.to_f32() - t.measure(.Display, 38, s)) * 0.5).floor()
+    let _ = c.title(mut t, 38, x, h / 2 + 11, s, WHITE)
+}
+
 namespace marrow.shot
 
 pub fn main() -> u8 {
@@ -94,11 +114,13 @@ pub fn main() -> u8 {
         m.ui.page = match what { "wifi" => .Wifi, "bluetooth" => .Bluetooth, "power" => .Power, "notices" => .Notices, "keys" => .Keys, "component" => .Component, _ => .Sound }
         m.ui.pick = match what { "wifi" => "Cellar 5G", "bluetooth" => "WH-1000XM4", _ => "" }
         m.ui.field = if what == "component" { "" } else { "dont open" }
-        let w: i32 = match what { "bar" => 1920, "osd" => marrow.OSD_W, "popups" => marrow.POPUP_W, "cat" => 1000, _ => marrow.PANEL_W }
+        let w: i32 = match what { "bar" => 1920, "osd" => marrow.OSD_W, "popups" => marrow.POPUP_W, "cat" => 1000, "name" => 640, "caption" => 1280, _ => marrow.PANEL_W }
         let h: i32 = match what {
             "bar" => marrow.BAR_H + marrow.BAR_DRIP
             "osd" => marrow.OSD_H
             "cat" => 600
+            "name" => 190
+            "caption" => 64
             "bleed" => marrow.BLEED_H
             "popups" => marrow.popup_zones(m, mut t, .None, 0, mut zones)
             _ => marrow.panel_zones(m, mut t, .None, 0, mut zones)
@@ -118,6 +140,8 @@ pub fn main() -> u8 {
                 "bar" => marrow.draw_bar(mut c, mut t, m.st, m.components, zones, runs, w, 3.0, .Speaker, .None, 0, "")
                 "osd" => marrow.draw_osd(mut c, mut t, m.st, .Speaker, w, h)
                 "cat" => c.meal(marrow.Meal { win: marrow.rect(30, 40, 700, 440), high: h, x: 720.0, r: marrow.CAT_R }, age, mut photo, mut coat)
+                "name" => c.name(mut t, w, h)
+                "caption" => c.caption(mut t, w, h, if args.len() > 2 { args[2] } else { "" })
                 "bleed" => c.bleed(w, h, age, 7)
                 "popups" => marrow.draw_popups(mut c, mut t, m, zones, .None, 0)
                 _ => marrow.draw_panel(mut c, mut t, m, zones, w, h, 1508, .None, 0)

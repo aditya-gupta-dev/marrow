@@ -14,7 +14,7 @@ die() { echo "tests: $*" >&2; exit 2; }
 about() { sed -n '1s/^# //p' "$TESTS/suites/$1.sh"; }
 all() { for f in "$TESTS"/suites/*.sh; do basename "$f" .sh; done | grep -vxE 'demo.*|pictures'; }
 
-if [ "${1:-}" = --list ]; then for n in $(all) pictures demo demo-closing; do printf '%-22s %s\n' "$n" "$(about "$n")"; done; exit; fi
+if [ "${1:-}" = --list ]; then for n in $(all) pictures demo demo-closing demo-film; do printf '%-22s %s\n' "$n" "$(about "$n")"; done; exit; fi
 [ -x "$MARROW" ] || die "there is no $MARROW; run make first"
 [ -x "$PREFIX/usr/bin/cage" ] || die "cage is missing; install it, or set PREFIX"
 [ -r "$GPU" ] || die "there is no $GPU; set GPU to a render node"

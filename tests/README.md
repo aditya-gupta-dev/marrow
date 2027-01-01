@@ -24,6 +24,9 @@ Pictures taken along the way and everything a suite said are in `tests/out/SUITE
 README's screenshots again, with the [wallpapers](../wallpapers/README.md) behind them; it also needs
 swaybg, neovim, imagemagick, ffmpeg and ttf-jetbrains-mono-nerd.
 
+`tools/film.sh` makes the README's heading and film again. On top of that it needs wf-recorder and a
+graphics card that encodes H.264.
+
 ## Writing a suite
 
 A suite is a shell script in `suites/`; its first line says what it is about. Source `$LIB/env.sh`,

@@ -19,7 +19,11 @@ class Obj(dbus.service.Object):
     def PropertiesChanged(s,i,c,x): pass
 class Session(dbus.service.Object):
     @dbus.service.method('org.freedesktop.login1.Session',in_signature='ssu')
-    def SetBrightness(s,a,b,c): log.write(f'SetBrightness {a} {b} {c}\n')
+    def SetBrightness(s,a,b,c):
+        log.write(f'SetBrightness {a} {b} {c}\n')
+        # Only the screenshots have lights of their own, and those should stay as they were set.
+        f=f'/run/user/1000/sys/{a}/{b}/brightness'
+        if os.path.exists(f): open(f,'w').write(f'{c}\n')
 class Tree(dbus.service.Object):
     def __init__(s,path): s.all={}; super().__init__(bus,path)
     def add(s,o): s.all[o.path]=o; s.InterfacesAdded(O(o.path),o.p); return o

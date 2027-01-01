@@ -1,18 +1,28 @@
-# marrow
+<h1 align="center"><img src="docs/images/marrow.png" width="640" alt="marrow"></h1>
 
-An analog-horror desktop shell for [Hyprland](https://hypr.land) on Arch Linux. A bar with teeth, a
-section for each part of the machine, and a notification daemon, in one small program.
+<p align="center">An analog-horror desktop shell for <a href="https://hypr.land">Hyprland</a> on Arch Linux, in one small program.</p>
 
-[![CI](https://github.com/aditya-gupta-dev/marrow/actions/workflows/ci.yml/badge.svg)](https://github.com/aditya-gupta-dev/marrow/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-dc3528)](LICENSE)
+<p align="center">
+  <a href="docs/images/marrow.mp4"><img src="docs/images/marrow.webp" width="960" alt="A film of marrow: the bar, sound, Wi-Fi, Bluetooth, power, volume, notifications, a music player, and a black cat that swallows a window"></a>
+  <br>
+  <a href="docs/images/marrow.mp4">Watch it at 60 frames a second</a>
+</p>
+
+## Features
+
+- **Bar** on every screen: workspaces, window title, clock, processor, memory and battery. It has
+  teeth, and drools one thread for each processor core: the longer, the busier.
+- **Sound**: outputs, inputs, and every program that plays or listens, each with its own level.
+- **Wi-Fi** and **Bluetooth**: see what is in range, join, pair, and type passwords and codes.
+- **Power**: battery, screen and keyboard light, power profile.
+- **Notifications**: pop-ups with buttons, a list of what you missed, and a switch to hold them back.
+- **Your own sections** in [Python, Go or Rust](sdk/README.md). A music player takes about 35 lines.
+- **A black cat** that comes up from the bottom of the screen and swallows the windows you close.
+  [Her speed, size and place](docs/using.md#the-cat) are up to you, and so is whether she comes at all.
+- **Small**: 3.4 MB of memory, a 0.8 MB program, and asleep until something happens. No toolkit, no
+  GPU context, no second thread. [Measured](tests/README.md) with one 1920x1080 screen.
 
 ## Screenshots
-
-![A terminal below the bar](docs/images/demo/desktop.jpg)
-
-A section and then a window close:
-
-![A section bleeds from the bar; a black cat swallows a window](docs/images/demo/closing.gif)
 
 | | |
 | --- | --- |
@@ -23,30 +33,6 @@ A section and then a window close:
 
 The networks, devices and messages are made up. The wallpapers are in [wallpapers](wallpapers/README.md),
 with where they come from.
-
-## What it does
-
-- **Bar** on every screen: workspaces, window title, clock, processor, memory, battery, and an icon
-  for each section. The bar drools one thread for each processor core: the longer, the busier.
-- **Sound**: outputs, inputs, and every program that is playing or listening, each with its own level.
-- **Wi-Fi** and **Bluetooth**: what is in range, joining, pairing, passwords and codes.
-- **Power**: battery, screen and keyboard light, power profile.
-- **Notifications**: pop-ups with buttons, a list, and a switch to hold them back.
-- **Your own sections**, in [Python, Go or Rust](sdk/README.md). A music player takes about 35 lines.
-- **Nothing just closes**: a black cat comes up at the bottom of the screen and swallows the window,
-  as smoothly as your screen can show it, and a section bleeds from the bar's teeth. [Her speed, size
-  and place](docs/using.md#the-cat) are up to you, and so is whether she comes at all.
-
-It is small because it does little else. There is no toolkit, no GPU context and no second thread: it
-speaks Wayland itself, draws with the CPU, and sleeps until something happens.
-
-| | |
-| --- | --- |
-| Memory | 3.4 MB resident, of which about 1 MB is its own |
-| Processor when nothing happens | 3.5 ms in 24 seconds |
-| Program | 0.8 MB, needs nothing but glibc |
-
-Measured with one 1920x1080 screen; see [tests](tests/README.md) for how.
 
 ## Install
 

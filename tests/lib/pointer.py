@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pointer.py CMD...  move X,Y | click [BTN] | down | up | scroll N | sleep S  (raw Wayland virtual pointer, output T1 1920x1080)"""
+"""pointer.py CMD...  move X,Y | glide X0,Y0,X1,Y1,MS | click [BTN] | down | up | scroll N | sleep S  (raw Wayland virtual pointer, output T1 1920x1080)"""
 import os,socket,struct,sys,time
 s=socket.socket(socket.AF_UNIX); s.connect(os.environ['XDG_RUNTIME_DIR']+'/'+os.environ['WAYLAND_DISPLAY'])
 def req(o,op,b=b''): s.sendall(struct.pack('<II',o,((8+len(b))<<16)|op)+b)
@@ -44,6 +44,9 @@ while k<len(a):
     elif c=='sweep':
         x0,x1,y,ms=map(int,a[k].split(',')); k+=1; n=ms//7
         for i in range(n+1): req(5,1,U(t(),x0+(x1-x0)*i//n,y,W,H)); req(5,4); time.sleep(.007)
+    elif c=='glide':  # the way a hand moves: off quickly, and slower towards the end
+        x0,y0,x1,y1,ms=map(int,a[k].split(',')); k+=1; n=max(1,ms//7)
+        for i in range(n+1): e=1-(1-i/n)**3; req(5,1,U(t(),round(x0+(x1-x0)*e),round(y0+(y1-y0)*e),W,H)); req(5,4); time.sleep(.007)
     elif c=='hold': time.sleep(600)
     elif c=='sleep': time.sleep(float(a[k])); k+=1; continue
     time.sleep(.05)
